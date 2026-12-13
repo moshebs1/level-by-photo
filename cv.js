@@ -124,7 +124,9 @@
   // Canny with sub-pixel edge positions (parabolic fit of magnitude across the edge).
   function canny(grad, w, h, opts) {
     var gx = grad.gx, gy = grad.gy, mag = grad.mag;
-    var high = Math.max(percentile(mag, opts.highPercentile), opts.minGradient);
+    // high threshold: a fixed share of the strongest gradients, but never inside the sensor
+    // noise (estimated from the median gradient, which flat wall dominates)
+    var high = Math.max(percentile(mag, opts.highPercentile), 3 * percentile(mag, 0.5), opts.minGradient);
     var low = high * opts.lowRatio;
     var nms = new Float32Array(w * h);
     var subx = new Float32Array(w * h), suby = new Float32Array(w * h);
@@ -188,14 +190,14 @@
 
   function detectSegmentsGray(gray, w, h, options) {
     var opts = Object.assign({
-      maxDim: 1000, sigma: 1.0, highPercentile: 0.85, lowRatio: 0.4, minGradient: 12,
+      maxDim: 1400, sigma: 1.0, highPercentile: 0.85, lowRatio: 0.4, minGradient: 12,
       angleWindow: 40,         // degrees around horizontal/vertical that are considered
       thetaStep: 0.25,         // Hough angle resolution, degrees
       voteSpread: 6,           // each edge pixel votes within +-this many degrees of its gradient
-      minLenFrac: 0.05,        // min segment length as fraction of the longer side
+      minLenFrac: 0.02,        // min segment length as fraction of the longer side
       maxGap: 6,               // px gap allowed inside one segment (working scale)
       band: 1.6,               // px distance to the line for a pixel to belong
-      maxSegments: 200
+      maxSegments: 400
     }, options || {});
 
     var ds = downscale(gray, w, h, opts.maxDim);
@@ -229,15 +231,16 @@
         if (th < 0) th += 180; // [0,180)
         if (th >= 90 - aw - opts.voteSpread && th <= 90 + aw + opts.voteSpread) cls = 'h'; else continue;
       }
-      var tc = Math.round((th - thMin) / step);
-      var x = subx[i], y = suby[i];
-      px.push(x); py.push(y); pth.push(th); pidx.push(i);
+      px.push(subx[i]); py.push(suby[i]); pth.push(th); pidx.push(i);
+      vote(px.length - 1, 1);
+    }
+    function vote(pi, dv) {
+      var x = px[pi], y = py[pi], tc = Math.round((pth[pi] - thMin) / step);
       var t0 = Math.max(0, tc - spreadBins), t1 = Math.min(nTheta - 1, tc + spreadBins);
       for (var tt = t0; tt <= t1; tt++) {
         var thv = thMin + tt * step;
         if (thv > aw && thv < 90 - aw) continue;
-        var r = Math.round(x * cosT[tt] + y * sinT[tt]) + diag;
-        acc[tt * nRho + r]++;
+        acc[tt * nRho + Math.round(x * cosT[tt] + y * sinT[tt]) + diag] += dv;
       }
     }
     var nPts = px.length;
@@ -311,6 +314,7 @@
     var segs = [];
     for (var pk = 0; pk < peaks.length && segs.length < opts.maxSegments; pk++) {
       var P = peaks[pk];
+      if (acc[P.t * nRho + P.r + diag] < minVotes) continue; // its pixels were used by earlier lines
       var thDeg = thMin + P.t * step, thr = thDeg * DEG;
       var c = Math.cos(thr), sn = Math.sin(thr);
       var ox = P.r * c, oy = P.r * sn;            // closest point of the line to origin
@@ -330,7 +334,7 @@
         if (!best || best.t1 - best.t0 < minLen || best.pts.length < (best.t1 - best.t0) * 0.5) continue;
         var m = momentsOf(best.pts);
         var f2 = fitMoments(m);
-        for (var u = 0; u < best.pts.length; u++) used[best.pts[u]] = 1;
+        for (var u = 0; u < best.pts.length; u++) { used[best.pts[u]] = 1; vote(best.pts[u], -1); }
         // endpoints: project extreme points on the fitted line
         var tmin2 = Infinity, tmax2 = -Infinity, sumT2 = 0;
         for (u = 0; u < best.pts.length; u++) {
@@ -551,7 +555,7 @@
   // ------------------------------------------------------------- items
 
   // Group segments into items: rectangles (frames, cabinets, windows), then lone edges.
-  function buildItems(segs, cam, frame) {
+  function buildItems(segs, cam, frame, strict) {
     var diag = Math.hypot(cam.w, cam.h);
     segs.forEach(function (s, i) {
       s.id = i;
@@ -572,7 +576,7 @@
       if (R - L < 0.6 * shorter) continue;
       if (Math.max(top.length, bot.length) > 1.6 * shorter) continue;
       var mid = (L + R) / 2, gapY = yAt(bot, mid) - yAt(top, mid);
-      if (gapY < diag * 0.04) continue;
+      if (gapY < diag * 0.012) continue;
       // find left and right sides
       var xl = (top.x1 + bot.x1) / 2, xr = (top.x2 + bot.x2) / 2;
       var yt = yAt(top, mid), yb = yAt(bot, mid);
@@ -586,6 +590,10 @@
         if (Math.abs(vx - xr) < tol && (!right || v.length > right.length)) right = v;
       }
       if (!left || !right || left === right) continue;
+      // a real frame on the wall is a rectangle: top and bottom parallel, sides parallel, and
+      // sides square to the top. Furniture seen in perspective fails this.
+      var ht = (top.tilt + bot.tilt) / 2, vl = (left.tilt + right.tilt) / 2;
+      if (strict && (Math.abs(top.tilt - bot.tilt) > 2 || Math.abs(left.tilt - right.tilt) > 2.5 || Math.abs(ht + vl) > 2.5)) continue;
       rects.push({ top: top, bot: bot, left: left, right: right, area: (xr - xl) * gapY });
     }
     rects.sort(function (a, b) { return b.area - a.area; });
@@ -734,8 +742,10 @@
     var ests = [];
     items.forEach(function (it) {
       if (it.type !== 'rect') return;
+      // small frames' vanishing points are too unstable to tell the wall's angle
+      if (it.box.x1 - it.box.x0 < 0.12 * cam.w || it.box.y1 - it.box.y0 < 0.08 * cam.h) return;
       var e = rectWallYaw(cam, frame, segs, it);
-      if (e && isFinite(e.yaw) && e.sigma < 3) ests.push(e);
+      if (e && isFinite(e.yaw) && e.sigma < 3 && Math.abs(e.yaw) < 55) ests.push(e);
     });
     if (!ests.length) return null;
     // inverse-variance weighted median
@@ -824,11 +834,30 @@
     // orientation through its two vanishing points (top/bottom edges meet at one,
     // left/right sides at the other). If they agree, re-measure everything on that wall.
     var wall = estimateWall(items, segs, cam, frame) || estimateWallFromLines(items, segs, cam, frame);
+    // Sanity check against the room itself: long edges (ceiling, skirting, shelves) are
+    // almost always level, so a wall angle that makes them much less level is rejected.
+    if (wall && !wall.square && !wall.fromLines) {
+      var longScore = function (its) {
+        var acc = 0, n = 0;
+        its.forEach(function (it) {
+          if (it.type !== 'edge') return;
+          var sg = segs[it.hsegs[0]];
+          if (sg.length < 0.25 * cam.w) return;
+          acc += sg.length * Math.min(Math.abs(it.tilt), 10); n++;
+        });
+        return n ? acc : null;
+      };
+      var before = longScore(items);
+      var trial = buildItems(segs, cam, wallFrame(g, wall.w));
+      var after = longScore(trial);
+      if (before !== null && after > before * 1.2 + 1) wall = estimateWallFromLines(items, segs, cam, frame);
+    }
     var wallKnown = !!wall;
     if (wall && wall.square) wall = null;
+    if (!wall) items = buildItems(segs, cam, frame, true);
     if (wall) {
       frame = wallFrame(g, wall.w);
-      items = buildItems(segs, cam, frame);
+      items = buildItems(segs, cam, frame, true);
       if (wall.single) {
         var refSeg = wall.single.hsegs[0];
         items.forEach(function (it) { if (it.hsegs.indexOf(refSeg) >= 0) it.isWallReference = true; });

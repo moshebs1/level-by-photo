@@ -344,7 +344,7 @@
   function visibleItems() {
     var r = state.result; if (!r) return [];
     var minW = Math.hypot(state.w, state.h) * 0.06;
-    var list = r.items.filter(function (it) { return it.weight >= minW && itemValue(it) != null; });
+    var list = r.items.filter(function (it) { return (it.type === 'rect' || it.weight >= minW) && itemValue(it) != null; });
     // unsure readings and uprights that set the reference go last
     var rank = function (it) { return it.isReference || it.isWallReference ? 2 : itemStatus(it) === 'unsure' ? 1 : 0; };
     return list.map(function (it, i) { return [rank(it), i, it]; }).sort(function (a, b) { return a[0] - b[0] || a[1] - b[1]; }).map(function (x) { return x[2]; });
