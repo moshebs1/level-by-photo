@@ -92,3 +92,20 @@ button, select, input, label.big { font: inherit; }
 #settings label.check { display: flex; gap: 10px; align-items: center; font-weight: 600; }
 .biasbox { background: rgba(245,176,65,.12); border: 1px solid #f5b041; border-radius: 10px; padding: 10px 12px; margin: 0 0 12px; font-size: 14px; }
 .biasbox .chip { margin-top: 8px; display: inline-block; }
+
+/* v2: tap to check */
+.chiprow { display: flex; gap: 8px; flex-wrap: wrap; margin: 2px 0 12px; }
+.taphint { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); background: rgba(0,0,0,.7); color: #fff; padding: 8px 16px; border-radius: 20px; font-size: 15px; pointer-events: none; white-space: nowrap; }
+.c-cant { color: var(--near); } .b-cant { background: var(--near); }
+.items .pm { font-weight: 500; font-size: 13px; color: var(--muted); display: block; text-align: right; }
+.items .acts { grid-column: 2 / 4; display: flex; gap: 8px; margin-top: 8px; }
+.items .acts .chip { padding: 5px 11px; font-size: 13px; }
+.dialog { position: absolute; left: 16px; right: 16px; top: 50%; transform: translateY(-50%); background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px; font-size: 16px; box-shadow: 0 10px 40px rgba(0,0,0,.6); }
+.dialog p { margin: 0 0 14px; }
+.dialogrow { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.calhome { text-align: center; font-size: 13px; color: var(--muted); margin: 0; }
+.reticle .hline { pointer-events: auto; touch-action: none; height: 44px; margin-top: -22px; border-top: 0; cursor: ns-resize; }
+.reticle .hline::before { content: ""; position: absolute; left: 0; right: 0; top: 21px; border-top: 2px solid var(--bad); box-shadow: 0 0 2px #000; }
+.reticle .hline.ok::before { border-color: var(--ok); }
+.reticle .hline .grip { position: absolute; left: 50%; top: 4px; width: 36px; height: 36px; margin-left: -18px; border-radius: 50%; background: rgba(0,0,0,.55); color: #fff; display: flex; align-items: center; justify-content: center; font-size: 18px; }
+.shutter.wait { opacity: .5; }

@@ -22,7 +22,9 @@ function render(opts) {
   for (let v = 0; v < H; v++) for (let u = 0; u < W; u++) {
     let acc = 0;
     for (let a = 0; a < ss; a++) for (let b = 0; b < ss; b++) {
-      const rc = [(u + (b + 0.5) / ss - 0.5 - cx) / f, (v + (a + 0.5) / ss - 0.5 - cy) / f, 1];
+      // jittered sampling avoids the regular stair-steps that bias short, nearly axis-aligned edges
+      const jx = opts.jitter ? rnd() : 0.5, jy = opts.jitter ? rnd() : 0.5;
+      const rc = [(u + (b + jx) / ss - 0.5 - cx) / f, (v + (a + jy) / ss - 0.5 - cy) / f, 1];
       // world ray = R^T rc
       const rw = [R[0][0] * rc[0] + R[1][0] * rc[1] + R[2][0] * rc[2], R[0][1] * rc[0] + R[1][1] * rc[1] + R[2][1] * rc[2], R[0][2] * rc[0] + R[1][2] * rc[1] + R[2][2] * rc[2]];
       const t = D / rw[2];

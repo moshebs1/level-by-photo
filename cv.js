@@ -361,7 +361,12 @@
       // verticals in a photo stay within ~20° of upright; steeper ones are diagonals (patterns, stairs)
       return sg.kind === 'h' || Math.abs(Math.atan2(sg.x2 - sg.x1, sg.y2 - sg.y1)) < 20 * DEG;
     }), Math.max(w, h));
-    return { segments: segs, width: w, height: h, workScale: scale, edgeCount: nPts };
+    var nRefined = 0;
+    if (opts.refine !== false && scale < 0.8) {
+      var R = 2.5 / scale + 2;
+      segs.forEach(function (sg) { if (refineSegment(gray, w, h, sg, R)) nRefined++; });
+    }
+    return { segments: segs, width: w, height: h, workScale: scale, edgeCount: nPts, refined: nRefined };
   }
 
   // Wallpaper, tiles, blinds and fabric make families of many short parallel lines close
@@ -385,6 +390,92 @@
     });
   }
 
+  // Re-measure a segment on the original, full-resolution pixels. Detection runs on a
+  // shrunken copy for speed; this walks along the found line, locates the edge to
+  // sub-pixel precision in each cross-section, and refits with outlier rejection.
+  // Returns true and updates the segment in place when the refit is trustworthy.
+  function refineSegment(gray, w, h, sg, R) {
+    var L = Math.hypot(sg.x2 - sg.x1, sg.y2 - sg.y1);
+    if (L < 8) return false;
+    var ux = (sg.x2 - sg.x1) / L, uy = (sg.y2 - sg.y1) / L, nx = -uy, ny = ux;
+    var stepT = Math.max(1, L / 500), nS = Math.floor(L / stepT) + 1;
+    var half = Math.ceil(R * 2), nK = 2 * half + 1; // offsets -R..R in 0.5 px steps
+    function sample(x, y) {
+      if (x < 0 || y < 0 || x > w - 1.001 || y > h - 1.001) return NaN;
+      var x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * w + x0;
+      return gray[i] * (1 - fx) * (1 - fy) + gray[i + 1] * fx * (1 - fy) + gray[i + w] * (1 - fx) * fy + gray[i + w + 1] * fx * fy;
+    }
+    var D = new Float32Array(nS * nK), prof = new Float32Array(nK), valid = new Uint8Array(nS);
+    var signAcc = 0, a, k;
+    for (a = 0; a < nS; a++) {
+      var t = a * stepT, bx = sg.x1 + ux * t, by = sg.y1 + uy * t, ok = true;
+      for (k = 0; k < nK; k++) {
+        var o = (k - half) * 0.5, qx = bx + nx * o, qy = by + ny * o;
+        // average 3 samples along the line to tame pixel noise
+        var v = (sample(qx - ux, qy - uy) + sample(qx, qy) + sample(qx + ux, qy + uy)) / 3;
+        if (v !== v) { ok = false; break; }
+        prof[k] = v;
+      }
+      if (!ok) continue;
+      valid[a] = 1;
+      var best = 0, bestV = 0;
+      for (k = 2; k < nK - 2; k++) {
+        var d = prof[k + 2] - prof[k - 2];
+        D[a * nK + k] = d;
+        if (Math.abs(d) > Math.abs(bestV)) { bestV = d; best = k; }
+      }
+      // polarity vote, weighted toward the centre where the detected edge is
+      signAcc += D[a * nK + half] + 0.5 * (D[a * nK + half - 1] + D[a * nK + half + 1]);
+    }
+    var sgn = signAcc >= 0 ? 1 : -1;
+    var xs = [], ys = [];
+    for (a = 0; a < nS; a++) {
+      if (!valid[a]) continue;
+      var base = a * nK, mx = 0;
+      for (k = 2; k < nK - 2; k++) { var dv = sgn * D[base + k]; if (dv > mx) mx = dv; }
+      if (mx <= 0) continue;
+      // the strong peak nearest to the detected line
+      var pk = -1, pd = 1e9;
+      for (k = 3; k < nK - 3; k++) {
+        var c = sgn * D[base + k];
+        if (c >= 0.5 * mx && c >= sgn * D[base + k - 1] && c >= sgn * D[base + k + 1] && Math.abs(k - half) < pd) { pd = Math.abs(k - half); pk = k; }
+      }
+      if (pk < 0) continue;
+      var m1 = sgn * D[base + pk - 1], m0 = sgn * D[base + pk], m2 = sgn * D[base + pk + 1];
+      var den = m1 - 2 * m0 + m2, off = den < 0 ? 0.5 * (m1 - m2) / den : 0;
+      if (off > 0.5) off = 0.5; else if (off < -0.5) off = -0.5;
+      var oo = (pk - half + off) * 0.5, tt = a * stepT;
+      xs.push(sg.x1 + ux * tt + nx * oo); ys.push(sg.y1 + uy * tt + ny * oo);
+    }
+    if (xs.length < Math.max(8, 0.5 * nS)) return false;
+    var keep = xs.map(function () { return true; }), fit = null, mom = null, nIn = 0;
+    for (var it = 0; it < 4; it++) {
+      mom = emptyMoments(); nIn = 0;
+      for (a = 0; a < xs.length; a++) if (keep[a]) { addPoint(mom, xs[a], ys[a]); nIn++; }
+      if (nIn < 8) return false;
+      fit = fitMoments(mom);
+      var res = [], fnx = -fit.dy, fny = fit.dx;
+      for (a = 0; a < xs.length; a++) res.push(Math.abs((xs[a] - fit.cx) * fnx + (ys[a] - fit.cy) * fny));
+      var sorted = res.filter(function (_, i2) { return keep[i2]; }).sort(function (p1, p2) { return p1 - p2; });
+      var sigma = Math.max(0.25, 1.4826 * sorted[sorted.length >> 1]);
+      for (a = 0; a < xs.length; a++) keep[a] = res[a] <= 2.5 * sigma;
+    }
+    if (nIn < Math.max(8, 0.45 * nS)) return false;
+    // the refit must stay close to the detected line (else it latched onto a neighbour)
+    var dAng = Math.abs(Math.asin(Math.max(-1, Math.min(1, ux * fit.dy - uy * fit.dx)))) / DEG;
+    if (dAng > 1.5) return false;
+    var t1 = (sg.x1 - fit.cx) * fit.dx + (sg.y1 - fit.cy) * fit.dy, t2 = (sg.x2 - fit.cx) * fit.dx + (sg.y2 - fit.cy) * fit.dy;
+    var sumT2 = 0;
+    for (a = 0; a < xs.length; a++) if (keep[a]) { var tp = (xs[a] - fit.cx) * fit.dx + (ys[a] - fit.cy) * fit.dy; sumT2 += tp * tp; }
+    sg.x1 = fit.cx + t1 * fit.dx; sg.y1 = fit.cy + t1 * fit.dy;
+    sg.x2 = fit.cx + t2 * fit.dx; sg.y2 = fit.cy + t2 * fit.dy;
+    sg.n = nIn; sg.rms = fit.rms; sg.moments = mom; sg.refined = true;
+    sg.sigmaDeg = Math.atan2(Math.max(fit.rms, 0.05), Math.sqrt(Math.max(sumT2, 1))) / DEG;
+    normalizeDirection(sg);
+    sg.length = Math.hypot(sg.x2 - sg.x1, sg.y2 - sg.y1);
+    return true;
+  }
+
   function scaleMoments(m, k) {
     return { n: m.n, sx: m.sx * k, sy: m.sy * k, sxx: m.sxx * k * k, sxy: m.sxy * k * k, syy: m.syy * k * k };
   }
@@ -397,6 +488,42 @@
 
   function detectSegments(rgba, w, h, options) {
     return detectSegmentsGray(rgbaToGray(rgba, w, h), w, h, options);
+  }
+
+  // Detect inside a window of the full-resolution image (used when the user taps a small
+  // object): the window is analysed at native resolution, results are in full-image coordinates.
+  function detectRegion(gray, w, h, x0, y0, cw, ch, options) {
+    x0 = Math.max(0, Math.round(x0)); y0 = Math.max(0, Math.round(y0));
+    cw = Math.min(w - x0, Math.round(cw)); ch = Math.min(h - y0, Math.round(ch));
+    var sub = new Float32Array(cw * ch);
+    for (var y = 0; y < ch; y++) sub.set(gray.subarray((y0 + y) * w + x0, (y0 + y) * w + x0 + cw), y * cw);
+    var det = detectSegmentsGray(sub, cw, ch, Object.assign({ minLenFrac: 0.05, maxDim: 1400 }, options || {}));
+    det.segments.forEach(function (sg) {
+      var m = sg.moments, n = m.n;
+      sg.moments = { n: n, sx: m.sx + n * x0, sy: m.sy + n * y0, sxx: m.sxx + 2 * x0 * m.sx + n * x0 * x0,
+        sxy: m.sxy + x0 * m.sy + y0 * m.sx + n * x0 * y0, syy: m.syy + 2 * y0 * m.sy + n * y0 * y0 };
+      sg.x1 += x0; sg.x2 += x0; sg.y1 += y0; sg.y2 += y0;
+    });
+    return det.segments;
+  }
+
+  // Tap handling end to end: try the whole-photo segments first, then look closer.
+  // result: output of analyze(). Returns a measured selection or null.
+  function selectFromTap(gray, w, h, result, px, py, minBox) {
+    var cam = result.camera, frame = result.frame, diag = Math.hypot(w, h);
+    var sel = selectAt(result.segments, cam, px, py, minBox);
+    var small = sel && sel.type === 'rect' && Math.min(sel.box.x1 - sel.box.x0, sel.box.y1 - sel.box.y0) < 0.05 * diag;
+    if (gray && (!sel || small || sel.type !== 'rect')) {
+      var halves = [0.09 * Math.min(w, h), 0.2 * Math.min(w, h)];
+      for (var i = 0; i < halves.length; i++) {
+        var hf = halves[i];
+        var segs = mergeCollinear(detectRegion(gray, w, h, px - hf, py - hf, 2 * hf, 2 * hf), 2 * hf * 1.414);
+        tiltSegments(segs, cam, frame);
+        var s2 = selectAt(segs, cam, px, py, minBox);
+        if (s2 && (s2.type === 'rect' || !sel)) { sel = s2; break; }
+      }
+    }
+    return sel ? measureSelection(sel, cam, frame) : null;
   }
 
   // Merge segments that lie on the same line and overlap or touch.
@@ -416,7 +543,7 @@
           var ux = Math.cos(aa), uy = Math.sin(aa), nx = -uy, ny = ux;
           var d1 = Math.abs((b.x1 - a.x1) * nx + (b.y1 - a.y1) * ny);
           var d2 = Math.abs((b.x2 - a.x1) * nx + (b.y2 - a.y1) * ny);
-          var tol = Math.max(2, diag * 0.002);
+          var tol = Math.max(1.5, diag * 0.0006);
           if (d1 > tol || d2 > tol) continue;
           var ta1 = 0, ta2 = (a.x2 - a.x1) * ux + (a.y2 - a.y1) * uy;
           var tb1 = (b.x1 - a.x1) * ux + (b.y1 - a.y1) * uy, tb2 = (b.x2 - a.x1) * ux + (b.y2 - a.y1) * uy;
@@ -726,9 +853,187 @@
     // frames: combine horizontal edges and the rotation implied by the sides
     if (type === 'rect' && hm && vm) {
       item.combined = (hm.tilt * hm.len + (-vm.tilt) * vm.len) / (hm.len + vm.len);
+      item.disagree = Math.abs(hm.tilt + vm.tilt);
+      item.hShare = hm.len / (hm.len + vm.len);
     }
     return item;
   }
+
+  // Degrees of change in a horizontal reading per degree of error in the wall's angle.
+  function yawSensitivity(cam, frame, sg) {
+    var k = cross(frame.g, frame.w);
+    var at = function (yd) {
+      var c = Math.cos(yd * DEG), sn = Math.sin(yd * DEG);
+      var w = norm([frame.w[0] * c + k[0] * sn, frame.w[1] * c + k[1] * sn, frame.w[2] * c + k[2] * sn]);
+      return segmentTilt(cam, wallFrame(frame.g, w), sg.x1, sg.y1, sg.x2, sg.y2, 'h');
+    };
+    return Math.abs(at(1) - at(-1)) / 2;
+  }
+
+  function tiltSegments(list, cam, frame) {
+    list.forEach(function (sg) { sg.tilt = segmentTilt(cam, frame, sg.x1, sg.y1, sg.x2, sg.y2, sg.kind); });
+    return list;
+  }
+
+  // ---------------------------------------------------------- tap to select
+  // Find the object under a tapped point: the smallest box whose four sides surround the
+  // tap (then grown outward over frame mouldings), or the single edge right under the tap.
+  // segs: segments with .tilt set. minBox: only accept boxes strictly larger than this one.
+  function selectAt(segs, cam, px, py, minBox) {
+    var diag = Math.hypot(cam.w, cam.h), T = diag * 0.003;
+    var hs = segs.filter(function (q) { return q.kind === 'h'; }), vs = segs.filter(function (q) { return q.kind === 'v'; });
+    function yAt(q, x) { return q.y1 + (q.y2 - q.y1) * (x - q.x1) / ((q.x2 - q.x1) || 1e-9); }
+    function xAt(q, y) { return q.x1 + (q.x2 - q.x1) * (y - q.y1) / ((q.y2 - q.y1) || 1e-9); }
+    function distTo(q) {
+      var dx = q.x2 - q.x1, dy = q.y2 - q.y1, t = ((px - q.x1) * dx + (py - q.y1) * dy) / (dx * dx + dy * dy);
+      t = Math.max(0, Math.min(1, t));
+      return Math.hypot(px - (q.x1 + t * dx), py - (q.y1 + t * dy));
+    }
+    function cands(list, isH, sign) {
+      var out = [];
+      list.forEach(function (q) {
+        var m = 0.1 * q.length;
+        if (isH) { if (px < q.x1 - m || px > q.x2 + m) return; var d = sign * (yAt(q, px) - py); if (d > 0) out.push({ q: q, d: d }); }
+        else { if (py < q.y1 - m || py > q.y2 + m) return; var d2 = sign * (xAt(q, py) - px); if (d2 > 0) out.push({ q: q, d: d2 }); }
+      });
+      out.sort(function (a, b) { return a.d - b.d; });
+      return out.slice(0, 7).map(function (o) { return o.q; });
+    }
+    function fitsH(q, xl, xr, slack) {
+      var W = xr - xl, cov = (Math.min(q.x2, xr) - Math.max(q.x1, xl)) / W;
+      return cov >= 0.55 && q.x1 >= xl - slack * W - T && q.x2 <= xr + slack * W + T;
+    }
+    function fitsV(q, yt, yb, slack) {
+      var H = yb - yt, cov = (Math.min(q.y2, yb) - Math.max(q.y1, yt)) / H;
+      return cov >= 0.55 && q.y1 >= yt - slack * H - T && q.y2 <= yb + slack * H + T;
+    }
+    var above = cands(hs, true, -1), below = cands(hs, true, 1), left = cands(vs, false, -1), right = cands(vs, false, 1);
+    var best = null;
+    function reachV(q, yt, yb) { var H = yb - yt; return q.y1 <= yt + 0.22 * H && q.y2 >= yb - 0.22 * H; }
+    function consider(top, bot, lf, rt) {
+      var missing = (top ? 0 : 1) + (bot ? 0 : 1) + (lf ? 0 : 1) + (rt ? 0 : 1);
+      if (missing > 1) return;
+      // a missing side (hidden behind objects, or too faint) is placed where its two neighbours end
+      var yt = top ? yAt(top, px) : (lf.y1 + rt.y1) / 2, yb = bot ? yAt(bot, px) : (lf.y2 + rt.y2) / 2;
+      var xl = lf ? xAt(lf, py) : (top.x1 + bot.x1) / 2, xr = rt ? xAt(rt, py) : (top.x2 + bot.x2) / 2;
+      var W = xr - xl, H = yb - yt;
+      if (W < 8 || H < 8 || px <= xl || px >= xr || py <= yt || py >= yb) return;
+      if (!top || !bot) { if (Math.abs(lf.y1 - rt.y1) > 0.15 * H + T || Math.abs(lf.y2 - rt.y2) > 0.15 * H + T) return; }
+      if (!lf || !rt) { if (Math.abs(top.x1 - bot.x1) > 0.15 * W + T || Math.abs(top.x2 - bot.x2) > 0.15 * W + T) return; }
+      if (minBox && !(xl <= minBox.x0 + 2 && xr >= minBox.x1 - 2 && yt <= minBox.y0 + 2 && yb >= minBox.y1 - 2 && W * H > 1.15 * (minBox.x1 - minBox.x0) * (minBox.y1 - minBox.y0))) return;
+      if ((top && !fitsH(top, xl, xr, 0.1)) || (bot && !fitsH(bot, xl, xr, 0.1))) return;
+      if ((lf && (!fitsV(lf, yt, yb, 0.1) || !reachV(lf, yt, yb))) || (rt && (!fitsV(rt, yt, yb, 0.1) || !reachV(rt, yt, yb)))) return;
+      // a rectangle on the wall: opposite sides parallel
+      if ((top && bot && Math.abs(top.tilt - bot.tilt) > 3) || (lf && rt && Math.abs(lf.tilt - rt.tilt) > 3)) return;
+      var area = W * H;
+      if (!best || missing < best.missing || (missing === best.missing && area < best.area))
+        best = { top: top, bot: bot, left: lf, right: rt, area: area, missing: missing, box: { x0: xl, x1: xr, y0: yt, y1: yb } };
+    }
+    above.forEach(function (top) { below.forEach(function (bot) { left.forEach(function (lf) { right.forEach(function (rt) { consider(top, bot, lf, rt); }); }); }); });
+    if (!best) {
+      left.forEach(function (lf) { right.forEach(function (rt) {
+        above.forEach(function (top) { consider(top, null, lf, rt); });
+        below.forEach(function (bot) { consider(null, bot, lf, rt); });
+      }); });
+      above.forEach(function (top) { below.forEach(function (bot) {
+        left.forEach(function (lf) { consider(top, bot, lf, null); });
+        right.forEach(function (rt) { consider(top, bot, null, rt); });
+      }); });
+    }
+
+    if (best) {
+      // grow outward across mouldings / mats: a parallel edge just outside replaces the side
+      for (var round = 0; round < 3; round++) {
+        var yt = best.box.y0, yb = best.box.y1, xl = best.box.x0, xr = best.box.x1, W = xr - xl, H = yb - yt, grew = false;
+        var pick = function (list, isH, cur, lo, hi) {
+          var found = null, fd = 1e9;
+          list.forEach(function (q) {
+            if (q === cur || Math.abs(q.tilt - cur.tilt) > 1.5) return;
+            var pos = isH ? yAt(q, px) : xAt(q, py);
+            if (pos <= lo || pos >= hi) return;
+            if (isH ? !fitsH(q, xl, xr, 0.15) : !fitsV(q, yt, yb, 0.15)) return;
+            var d = Math.abs(pos - (isH ? yAt(cur, px) : xAt(cur, py)));
+            if (d < fd) { fd = d; found = q; }
+          });
+          return found;
+        };
+        var g = Math.max(0.12 * Math.min(W, H), T * 2), n;
+        if (best.top && (n = pick(hs, true, best.top, yt - g, yt))) { best.top = n; best.box.y0 = yAt(n, px); grew = true; }
+        if (best.bot && (n = pick(hs, true, best.bot, yb, yb + g))) { best.bot = n; best.box.y1 = yAt(n, px); grew = true; }
+        if (best.left && (n = pick(vs, false, best.left, xl - g, xl))) { best.left = n; best.box.x0 = xAt(n, py); grew = true; }
+        if (best.right && (n = pick(vs, false, best.right, xr, xr + g))) { best.right = n; best.box.x1 = xAt(n, py); grew = true; }
+        if (!grew) break;
+      }
+    }
+    // nearest single edge to the finger; horizontals are preferred (they are what gets levelled)
+    var near = null, nd = diag * 0.03, nearRaw = 1e9;
+    segs.forEach(function (q) {
+      var d = distTo(q), dw = q.kind === 'h' ? d : d * 1.6;
+      if (dw < nd) { nd = dw; near = q; nearRaw = d; }
+    });
+
+    if (best) {
+      var b = best.box;
+      var sides = [best.top, best.bot, best.left, best.right];
+      var some = function (arr) { return arr.filter(function (q) { return !!q; }); };
+      // the box wins unless the finger is right on some other line
+      var onLine = near && sides.indexOf(near) < 0 && nearRaw < Math.min(diag * 0.006, 0.12 * Math.min(b.x1 - b.x0, b.y1 - b.y0));
+      if (!onLine) return { type: 'rect', hsegs: some([best.top, best.bot]), vsegs: some([best.left, best.right]), box: b, sidesFound: 4 - best.missing };
+    }
+    if (near) {
+      var isH = near.kind === 'h', grp = [near];
+      (isH ? hs : vs).forEach(function (q) {
+        if (q === near || Math.abs(q.tilt - near.tilt) > 1.5) return;
+        var lo = Math.max(isH ? q.x1 : q.y1, isH ? near.x1 : near.y1), hi = Math.min(isH ? q.x2 : q.y2, isH ? near.x2 : near.y2);
+        if (hi - lo < 0.5 * Math.min(q.length, near.length)) return;
+        var mid = (lo + hi) / 2, d = isH ? Math.abs(yAt(q, mid) - yAt(near, mid)) : Math.abs(xAt(q, mid) - xAt(near, mid));
+        if (d < diag * 0.02) grp.push(q);
+      });
+      return isH ? { type: 'edge', hsegs: grp, vsegs: [], box: null } : { type: 'vertical', hsegs: [], vsegs: grp, box: null };
+    }
+    return null;
+  }
+
+  // Reading for a selection (segments must carry .tilt for the current reference).
+  function measureSelection(sel, cam, frame) {
+    function wmean(list) {
+      var tw = 0, acc = 0, sig = 0;
+      list.forEach(function (q) { tw += q.length; acc += q.tilt * q.length; });
+      list.forEach(function (q) { sig += Math.pow(q.length / tw, 2) * q.sigmaDeg * q.sigmaDeg; });
+      return tw ? { tilt: acc / tw, sigma: Math.sqrt(sig), len: tw } : null;
+    }
+    var hm = wmean(sel.hsegs), vm = wmean(sel.vsegs);
+    var out = { type: sel.type, box: sel.box, segs: sel.hsegs.concat(sel.vsegs), hsegs: sel.hsegs, vsegs: sel.vsegs, sidesFound: sel.sidesFound, tilt: hm ? hm.tilt : null, lean: vm ? vm.tilt : null,
+      sigma: hm ? hm.sigma : vm.sigma, weight: (hm ? hm.len : 0) + (vm ? vm.len : 0), disagree: 0, hShare: 1, yawSens: 0, selected: true };
+    if (hm) out.yawSens = yawSensitivity(cam, frame, sel.hsegs[0]);
+    if (sel.type === 'rect' && hm && vm) {
+      out.disagree = Math.abs(hm.tilt + vm.tilt);
+      out.hShare = hm.len / (hm.len + vm.len);
+      // top/bottom and the sides are two independent measurements of the same rotation
+      out.value = (hm.tilt * hm.len - vm.tilt * vm.len) / (hm.len + vm.len);
+      out.sigma = Math.sqrt(Math.pow(out.hShare * hm.sigma, 2) + Math.pow((1 - out.hShare) * vm.sigma, 2));
+    } else out.value = hm ? hm.tilt : vm.tilt;
+    return out;
+  }
+
+  // Re-measure an existing selection after the reference changed.
+  function remeasure(sel, cam, frame) {
+    tiltSegments(sel.hsegs.concat(sel.vsegs), cam, frame);
+    return measureSelection(sel, cam, frame);
+  }
+
+  // One-sigma uncertainty of a reading, degrees. ctx: { refSigma, yawSigma }.
+  //  - fit: how well the edge pixels pin down the line
+  //  - reference: how well true horizontal is known (sensor, door frames, ...)
+  //  - perspective: unknown wall angle times how sensitive this edge is to it
+  //  - disagreement: a box whose top/bottom and sides imply different rotations
+  function uncertainty(item, ctx) {
+    var fit = Math.max(item.sigma || 0, 0.03);
+    var persp = (item.yawSens || 0) * ctx.yawSigma * (item.type === 'rect' ? (item.hShare == null ? 1 : item.hShare) : 1);
+    var dis = (item.disagree || 0) / 2;
+    return { total: Math.sqrt(fit * fit + ctx.refSigma * ctx.refSigma + persp * persp + dis * dis), fit: fit, ref: ctx.refSigma, persp: persp, dis: dis };
+  }
+
 
   function planeNormal(cam, s) { return norm(cross(ray(cam, s.x1, s.y1), ray(cam, s.x2, s.y2))); }
 
@@ -845,6 +1150,23 @@
     return mkWall(yaw, agree.length);
   }
 
+  // Calibration against a door frame: compare the sensor's idea of "down" with the long
+  // plumb lines in the photo. Returns the roll correction (degrees) to pass as ref.rollFix,
+  // or null with a reason when the photo is not good enough.
+  function calibrateRoll(det, gravity, focal35) {
+    var cam = makeCamera(det.width, det.height, focal35);
+    var segs = mergeCollinear(det.segments.map(function (q) { return Object.assign({}, q); }), Math.hypot(det.width, det.height));
+    segs.forEach(function (q, i) { q.id = i; });
+    var longV = segs.filter(function (q) { return q.kind === 'v' && q.length >= 0.3 * det.height; });
+    if (longV.length < 2) return { ok: false, reason: 'no-lines' };
+    var est = gravityFromVerticals(longV, cam);
+    if (!est) return { ok: false, reason: 'disagree' };
+    var rs = rollPitch(norm(gravity)), rv = rollPitch(est.g);
+    var off = rs.roll - rv.roll;
+    if (Math.abs(off) > 4 || Math.abs(rs.pitch - rv.pitch) > 12) return { ok: false, reason: 'implausible', offset: off };
+    return { ok: true, offset: off, lines: est.support, length: est.supportLen / det.height };
+  }
+
   // Full analysis given detected segments and a reference.
   // ref: { mode: 'sensor'|'auto'|'image', gravity?: [x,y,z] }
   function analyze(det, ref, focal35) {
@@ -869,7 +1191,7 @@
     if (ref && ref.rollFix) {
       var rf = -ref.rollFix * DEG, cr = Math.cos(rf), sr = Math.sin(rf);
       g = norm([g[0] * cr - g[1] * sr, g[0] * sr + g[1] * cr, g[2]]);
-      note = (note ? note + '. ' : '') + 'Corrected by ' + Math.abs(ref.rollFix).toFixed(1) + '° using the room\'s long lines';
+      if (ref.roomFix) note = (note ? note + '. ' : '') + 'Corrected by ' + Math.abs(ref.roomFix).toFixed(1) + '° using the room\'s long lines';
     }
     var frame = wallFrame(g);
     var items = buildItems(segs, cam, frame);
@@ -940,15 +1262,7 @@
     // Lines far above/below eye level are sensitive; the UI uses this to flag readings that
     // perspective alone could explain when the wall angle could not be measured.
     items.forEach(function (it) {
-      it.yawSens = 0;
-      if (wallKnown || !it.hsegs.length) return;
-      var sg = segs[it.hsegs[0]], k = cross(frame.g, frame.w);
-      var at = function (yd) {
-        var c = Math.cos(yd * DEG), sn = Math.sin(yd * DEG);
-        var w = norm([frame.w[0] * c + k[0] * sn, frame.w[1] * c + k[1] * sn, frame.w[2] * c + k[2] * sn]);
-        return segmentTilt(cam, wallFrame(frame.g, w), sg.x1, sg.y1, sg.x2, sg.y2, 'h');
-      };
-      it.yawSens = Math.abs(at(1) - at(-1)) / 2;
+      it.yawSens = it.hsegs.length && it.wall !== 'side' ? yawSensitivity(cam, frame, segs[it.hsegs[0]]) : 0;
     });
     var refSet = {}; refIds.forEach(function (id) { refSet[id] = true; });
     items.forEach(function (it) { it.isReference = it.type === 'vertical' && it.vsegs.some(function (id) { return refSet[id]; }); });
@@ -971,14 +1285,15 @@
       if (Math.abs(med) >= 0.4 && agreeing >= 3 && agreeing >= 0.6 * longs.length) bias = med;
     }
     var rp = rollPitch(frame.g);
-    return { segments: segs, items: items, camera: cam, frame: frame, reference: used, note: note, roll: rp.roll, pitch: rp.pitch, wallYaw: wall ? wall.yaw : 0, roomBias: bias };
+    return { segments: segs, items: items, camera: cam, frame: frame, reference: used, note: note, roll: rp.roll, pitch: rp.pitch, wallYaw: wall ? wall.yaw : 0, wallKnown: wallKnown, roomBias: bias };
   }
 
   return {
     rgbaToGray: rgbaToGray, detectSegments: detectSegments, detectSegmentsGray: detectSegmentsGray,
     analyze: analyze, segmentTilt: segmentTilt, wallFrame: wallFrame, makeCamera: makeCamera,
     gravityFromOrientation: gravityFromOrientation, deviceGravity: deviceGravity, deviceToCamera: deviceToCamera, gravityFromVerticals: gravityFromVerticals,
-    rollPitch: rollPitch, mergeCollinear: mergeCollinear,
-    _internal: { cross: cross, dot: dot, norm: norm, ray: ray, fitMoments: fitMoments }
+    rollPitch: rollPitch, mergeCollinear: mergeCollinear, selectAt: selectAt, measureSelection: measureSelection, remeasure: remeasure,
+    calibrateRoll: calibrateRoll, detectRegion: detectRegion, selectFromTap: selectFromTap, uncertainty: uncertainty, tiltSegments: tiltSegments, yawSensitivity: yawSensitivity,
+    _internal: { refineSegment: refineSegment, cross: cross, dot: dot, norm: norm, ray: ray, fitMoments: fitMoments }
   };
 });
