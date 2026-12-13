@@ -214,7 +214,7 @@
     drawTo(c, 1, 0, 0, unit);
     var ctx = c.getContext('2d');
     // caption with the result list
-    var items = visibleItems().slice(0, state.limit);
+    var items = shownItems();
     var lines = items.map(function (it, i) { return (i + 1) + '  ' + fmtDeg(itemValue(it)) + (itemStatus(it) === 'unsure' ? ' (unsure)' : ''); });
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     var fs = 14 * unit, pad = 8 * unit;
@@ -283,7 +283,7 @@
     state = {
       canvas: c, w: c.width, h: c.height, det: null, gravity: meta.gravity, focal35: meta.focal35,
       focalSource: meta.focalSource, sensorNote: meta.sensorNote || '', result: null, selected: -1,
-      manual: null, showAll: false, limit: 8, ref: meta.gravity ? 'sensor' : 'auto', widths: {},
+      manual: null, showAll: false, showUnsure: false, limit: 8, ref: meta.gravity ? 'sensor' : 'auto', widths: {},
       original: meta.original || null
     };
     $('refSelect').querySelector('option[value=sensor]').disabled = !meta.gravity;
@@ -336,7 +336,7 @@
   function isUnsure(it, v) {
     if (Math.abs(v) <= settings.tol) return false;
     if (Math.abs(v) > 5) return true;
-    return it.type !== 'vertical' && it.yawSens > 0 && Math.abs(v) <= it.yawSens * 8;
+    return it.type !== 'vertical' && it.yawSens > 0 && Math.abs(v) <= it.yawSens * 12;
   }
   function itemStatus(it) { var v = itemValue(it); return isUnsure(it, v) ? 'unsure' : statusOf(v); }
   var COLORS = { ok: '#2ecc71', near: '#f5b041', bad: '#ff5a4f', unsure: '#8fa1b3' };
@@ -350,6 +350,14 @@
     return list.map(function (it, i) { return [rank(it), i, it]; }).sort(function (a, b) { return a[0] - b[0] || a[1] - b[1]; }).map(function (x) { return x[2]; });
   }
 
+  // What the list and the picture show: confident items first (up to the limit), and the
+  // unsure ones only when asked for.
+  function shownItems() {
+    var all = visibleItems();
+    var sure = all.filter(function (it) { return itemStatus(it) !== 'unsure'; }).slice(0, state.limit);
+    if (!state.showUnsure) return sure;
+    return sure.concat(all.filter(function (it) { return itemStatus(it) === 'unsure'; }));
+  }
   function itemName(it, n) {
     return it.type === 'rect' ? 'Frame ' + n : it.type === 'edge' ? 'Shelf or edge ' + n : 'Upright ' + n;
   }
@@ -377,12 +385,12 @@
     $('refNote').textContent = notes.join(' ');
 
     var items = visibleItems();
-    var shown = items.slice(0, state.limit);
+    var shown = shownItems();
     var sure = items.filter(function (it) { return itemStatus(it) !== 'unsure'; });
     var nOk = sure.filter(function (it) { return itemStatus(it) === 'ok'; }).length;
     var nUnsure = items.length - sure.length;
     $('summary').textContent = items.length
-      ? nOk + ' of ' + sure.length + ' items level (within ±' + settings.tol.toFixed(1) + '°)' + (nUnsure ? ', ' + nUnsure + ' unsure' : '')
+      ? nOk + ' of ' + sure.length + ' items level (within ±' + settings.tol.toFixed(1) + '°)'
       : 'No straight edges found. Try Measure a line.';
     list.innerHTML = '';
     var counters = { rect: 0, edge: 0, vertical: 0 };
@@ -415,7 +423,12 @@
       li.addEventListener('click', function () { state.selected = state.selected === idx ? -1 : idx; renderPanel(); draw(); });
       list.appendChild(li);
     });
-    $('btnMore').classList.toggle('hidden', items.length <= state.limit);
+    var hiddenSure = sure.length - shown.filter(function (it) { return itemStatus(it) !== 'unsure'; }).length;
+    var btn = $('btnMore');
+    if (hiddenSure > 0) { btn.textContent = 'Show ' + hiddenSure + ' more'; btn.dataset.mode = 'more'; }
+    else if (nUnsure && !state.showUnsure) { btn.textContent = 'Show ' + nUnsure + ' unsure ' + (nUnsure === 1 ? 'line' : 'lines') + ' (likely perspective)'; btn.dataset.mode = 'unsure'; }
+    else { btn.dataset.mode = ''; }
+    btn.classList.toggle('hidden', !btn.dataset.mode);
     if (state.manual) updateManualReadout();
   }
 
@@ -447,7 +460,7 @@
         ctx.lineWidth = 1.5 * px; ctx.strokeStyle = 'rgba(79,179,255,.8)';
         r.segments.forEach(function (sg) { line(ctx, sg); });
       }
-      var items = visibleItems().slice(0, state.limit);
+      var items = shownItems();
       items.forEach(function (it, idx) {
         var v = itemValue(it), col = COLORS[itemStatus(it)];
         var sel = interactive && state.selected === idx, dim = interactive && state.selected >= 0 && !sel;
@@ -601,7 +614,10 @@
   $('btnMeasure').addEventListener('click', toggleManual);
   $('refSelect').addEventListener('change', function (e) { state.ref = e.target.value; recompute(); });
   $('chkAllLines').addEventListener('change', function (e) { if (state) { state.showAll = e.target.checked; draw(); } });
-  $('btnMore').addEventListener('click', function () { state.limit += 10; renderPanel(); draw(); });
+  $('btnMore').addEventListener('click', function (e) {
+    if (e.target.dataset.mode === 'unsure') state.showUnsure = true; else state.limit += 10;
+    renderPanel(); draw();
+  });
   $('btnSettings').addEventListener('click', function () { show('settings'); });
   $('btnSettingsBack').addEventListener('click', function () { show(state && state.result ? 'results' : 'home'); if (state) recompute(); });
   $('tolRange').value = settings.tol; $('tolValue').textContent = settings.tol.toFixed(1) + '°';

@@ -357,7 +357,32 @@
         segs.push(seg);
       }
     }
+    segs = dropTexture(segs.filter(function (sg) {
+      // verticals in a photo stay within ~20° of upright; steeper ones are diagonals (patterns, stairs)
+      return sg.kind === 'h' || Math.abs(Math.atan2(sg.x2 - sg.x1, sg.y2 - sg.y1)) < 20 * DEG;
+    }), Math.max(w, h));
     return { segments: segs, width: w, height: h, workScale: scale, edgeCount: nPts };
+  }
+
+  // Wallpaper, tiles, blinds and fabric make families of many short parallel lines close
+  // together. Real edges to check (frames, shelves) don't, so such families are dropped.
+  function dropTexture(segs, maxSide) {
+    var info = segs.map(function (sg) {
+      return { a: Math.atan2(sg.y2 - sg.y1, sg.x2 - sg.x1), mx: (sg.x1 + sg.x2) / 2, my: (sg.y1 + sg.y2) / 2, L: sg.length };
+    });
+    return segs.filter(function (sg, i) {
+      var me = info[i];
+      if (me.L > 0.25 * maxSide) return true; // long edges are never texture
+      var n = 0;
+      for (var j = 0; j < segs.length; j++) {
+        if (j === i) continue;
+        var o = info[j], da = Math.abs(o.a - me.a); if (da > Math.PI) da = 2 * Math.PI - da;
+        if (da > 3 * DEG || o.L < me.L * 0.5 || o.L > me.L * 2) continue;
+        if (Math.hypot(o.mx - me.mx, o.my - me.my) > 1.2 * me.L) continue;
+        n++;
+      }
+      return n < 8;
+    });
   }
 
   function scaleMoments(m, k) {
@@ -825,8 +850,12 @@
       var pre = buildItems(segs, cam, wallFrame(g)), skip = {};
       pre.forEach(function (it) { if (it.type === 'rect') it.vsegs.concat(it.inner).forEach(function (id) { skip[id] = true; }); });
       var est = gravityFromVerticals(segs.filter(function (s) { return !skip[s.id]; }), cam);
+      var rpE = est && rollPitch(est.g);
+      // Phones photographing walls are rarely aimed more than ~20° up/down or rolled >10°;
+      // a fit that says so latched onto non-vertical things (fabric, plants, patterns).
+      if (est && (Math.abs(rpE.pitch) > 20 || Math.abs(rpE.roll) > 10)) { est = null; note = 'Could not find reliable door frames or wall corners; using the photo edges instead'; }
       if (est) { g = est.g; used = 'auto'; note = est.support + ' vertical lines agree'; refIds = est.ids; }
-      else note = 'Not enough vertical lines; using the photo edges instead';
+      else if (!note) note = 'Not enough vertical lines; using the photo edges instead';
     }
     var frame = wallFrame(g);
     var items = buildItems(segs, cam, frame);
