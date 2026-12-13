@@ -189,7 +189,7 @@
   function detectSegmentsGray(gray, w, h, options) {
     var opts = Object.assign({
       maxDim: 1000, sigma: 1.0, highPercentile: 0.85, lowRatio: 0.4, minGradient: 12,
-      angleWindow: 25,         // degrees around horizontal/vertical that are considered
+      angleWindow: 40,         // degrees around horizontal/vertical that are considered
       thetaStep: 0.25,         // Hough angle resolution, degrees
       voteSpread: 6,           // each edge pixel votes within +-this many degrees of its gradient
       minLenFrac: 0.05,        // min segment length as fraction of the longer side
@@ -752,6 +752,56 @@
     return { w: w, yaw: yaw, sigma: sig, count: ests.length };
   }
 
+  // Without frames: a level line far above or below eye level only looks level in the photo
+  // for one particular wall angle. If several long horizontal edges at clearly different
+  // heights (ceiling line, skirting, shelves) agree on that angle, use it.
+  function estimateWallFromLines(items, segs, cam, frame) {
+    var ests = [];
+    items.forEach(function (it) {
+      if (it.type !== 'edge') return;
+      var s = segs[it.hsegs[0]];
+      if (s.length < 0.25 * cam.w) return;
+      // tilt as a function of wall yaw; find the yaw where it is zero (bisection)
+      var tiltAt = function (yawDeg) {
+        var c = Math.cos(yawDeg * DEG), sn = Math.sin(yawDeg * DEG), k = cross(frame.g, frame.w);
+        var w = norm([frame.w[0] * c + k[0] * sn, frame.w[1] * c + k[1] * sn, frame.w[2] * c + k[2] * sn]);
+        return segmentTilt(cam, wallFrame(frame.g, w), s.x1, s.y1, s.x2, s.y2, 'h');
+      };
+      var slope = (tiltAt(1) - tiltAt(-1)) / 2; // degrees of tilt per degree of yaw
+      if (Math.abs(slope) < 0.08) return;          // too close to eye level to tell
+      var lo = -60, hi = 60, flo = tiltAt(lo), fhi = tiltAt(hi);
+      if ((flo > 0) === (fhi > 0)) return;
+      for (var i = 0; i < 50; i++) { var m = (lo + hi) / 2, fm = tiltAt(m); if ((fm > 0) === (flo > 0)) { lo = m; flo = fm; } else hi = m; }
+      var mid = (s.y1 + s.y2) / 2;
+      ests.push({ yaw: (lo + hi) / 2, wt: s.length * Math.abs(slope), y: mid, len: s.length, slope: Math.abs(slope), item: it });
+    });
+    if (!ests.length) return null;
+    var mkWall = function (yaw, count, single) {
+      if (Math.abs(yaw) < 1.5) return null;
+      var c = Math.cos(yaw * DEG), sn = Math.sin(yaw * DEG), k = cross(frame.g, frame.w);
+      var w = norm([frame.w[0] * c + k[0] * sn, frame.w[1] * c + k[1] * sn, frame.w[2] * c + k[2] * sn]);
+      return { w: w, yaw: yaw, count: count, fromLines: true, single: single || null };
+    };
+    // A single long ceiling or floor line far from eye level pins the wall angle well
+    // (rooms are built level to a fraction of a degree), so it may stand alone.
+    var single = function () {
+      var ok = ests.filter(function (e) { return e.len >= 0.5 * cam.w && e.slope >= 0.2; });
+      if (!ok.length) return null;
+      // the highest such line is usually the ceiling, the most reliably level edge in a room
+      ok.sort(function (a, b) { return a.y - b.y; });
+      return mkWall(ok[0].yaw, 1, ok[0].item);
+    };
+    if (ests.length < 2) return single();
+    ests.sort(function (a, b) { return a.yaw - b.yaw; });
+    var tw = 0; ests.forEach(function (e) { tw += e.wt; });
+    var acc = 0, yaw = ests[0].yaw;
+    for (var i = 0; i < ests.length; i++) { acc += ests[i].wt; if (acc >= tw / 2) { yaw = ests[i].yaw; break; } }
+    var agree = ests.filter(function (e) { return Math.abs(e.yaw - yaw) < 2; });
+    var ys = agree.map(function (e) { return e.y; });
+    if (agree.length < 2 || Math.max.apply(null, ys) - Math.min.apply(null, ys) < 0.15 * cam.h) return single();
+    return mkWall(yaw, agree.length);
+  }
+
   // Full analysis given detected segments and a reference.
   // ref: { mode: 'sensor'|'auto'|'image', gravity?: [x,y,z] }
   function analyze(det, ref, focal35) {
@@ -773,12 +823,31 @@
     // Photos taken at an angle to the wall: each detected frame/cabinet gives the wall's
     // orientation through its two vanishing points (top/bottom edges meet at one,
     // left/right sides at the other). If they agree, re-measure everything on that wall.
-    var wall = estimateWall(items, segs, cam, frame);
+    var wall = estimateWall(items, segs, cam, frame) || estimateWallFromLines(items, segs, cam, frame);
     if (wall) {
       frame = wallFrame(g, wall.w);
       items = buildItems(segs, cam, frame);
-      note = (note ? note + '. ' : '') + 'Wall is ' + Math.abs(wall.yaw).toFixed(1) + '° off square to the camera, corrected using ' + wall.count + (wall.count === 1 ? ' frame' : ' frames');
+      if (wall.single) {
+        var refSeg = wall.single.hsegs[0];
+        items.forEach(function (it) { if (it.hsegs.indexOf(refSeg) >= 0) it.isWallReference = true; });
+      }
+      note = (note ? note + '. ' : '') + 'Wall is ' + Math.abs(wall.yaw).toFixed(1) + '° off square to the camera, corrected using ' +
+        (wall.single ? 'the long ceiling or floor line, assumed level' : wall.fromLines ? wall.count + ' long horizontal lines (ceiling, floor, shelves)' : wall.count + (wall.count === 1 ? ' frame' : ' frames'));
     }
+    // How much each horizontal reading would change per degree of unknown wall angle.
+    // Lines far above/below eye level are sensitive; the UI uses this to flag readings that
+    // perspective alone could explain when the wall angle could not be measured.
+    items.forEach(function (it) {
+      it.yawSens = 0;
+      if (wall || !it.hsegs.length) return;
+      var sg = segs[it.hsegs[0]], k = cross(frame.g, frame.w);
+      var at = function (yd) {
+        var c = Math.cos(yd * DEG), sn = Math.sin(yd * DEG);
+        var w = norm([frame.w[0] * c + k[0] * sn, frame.w[1] * c + k[1] * sn, frame.w[2] * c + k[2] * sn]);
+        return segmentTilt(cam, wallFrame(frame.g, w), sg.x1, sg.y1, sg.x2, sg.y2, 'h');
+      };
+      it.yawSens = Math.abs(at(1) - at(-1)) / 2;
+    });
     var refSet = {}; refIds.forEach(function (id) { refSet[id] = true; });
     items.forEach(function (it) { it.isReference = it.type === 'vertical' && it.vsegs.some(function (id) { return refSet[id]; }); });
     var rp = rollPitch(frame.g);

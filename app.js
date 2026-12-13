@@ -240,14 +240,23 @@
     var a = Math.abs(v), t = settings.tol;
     return a <= t ? 'ok' : a <= 2 * t ? 'near' : 'bad';
   }
-  var COLORS = { ok: '#2ecc71', near: '#f5b041', bad: '#ff5a4f' };
+  // A reading that perspective could explain: very large (side walls, receding edges), or a
+  // line far from eye level when the wall angle could not be measured (assume up to 8° off-square).
+  function isUnsure(it, v) {
+    if (Math.abs(v) <= settings.tol) return false;
+    if (Math.abs(v) > 5) return true;
+    return it.type !== 'vertical' && it.yawSens > 0 && Math.abs(v) <= it.yawSens * 8;
+  }
+  function itemStatus(it) { var v = itemValue(it); return isUnsure(it, v) ? 'unsure' : statusOf(v); }
+  var COLORS = { ok: '#2ecc71', near: '#f5b041', bad: '#ff5a4f', unsure: '#8fa1b3' };
 
   function visibleItems() {
     var r = state.result; if (!r) return [];
     var minW = Math.hypot(state.w, state.h) * 0.06;
     var list = r.items.filter(function (it) { return it.weight >= minW && itemValue(it) != null; });
-    // uprights that set the reference are level by definition: list them last
-    return list.filter(function (it) { return !it.isReference; }).concat(list.filter(function (it) { return it.isReference; }));
+    // unsure readings and uprights that set the reference go last
+    var rank = function (it) { return it.isReference || it.isWallReference ? 2 : itemStatus(it) === 'unsure' ? 1 : 0; };
+    return list.map(function (it, i) { return [rank(it), i, it]; }).sort(function (a, b) { return a[0] - b[0] || a[1] - b[1]; }).map(function (x) { return x[2]; });
   }
 
   function itemName(it, n) {
@@ -256,6 +265,10 @@
   function itemDesc(it, v) {
     var a = Math.abs(v).toFixed(1);
     if (it.isReference) return 'Used to find true vertical, so it reads plumb by definition.';
+    if (it.isWallReference) return 'Used to find the angle of the wall, so it reads level by definition.';
+    if (isUnsure(it, v)) return Math.abs(v) > 5
+      ? 'Probably not on the wall facing you (a side wall or an edge going into the distance), so this is perspective, not tilt.'
+      : 'Unsure: this edge is far above or below eye level, so standing a few degrees off-square to the wall could cause this reading. Stand square to the wall, or get the floor line or a frame in the photo too.';
     if (statusOf(v) === 'ok') return it.type === 'vertical' ? 'Plumb within tolerance.' : 'Level within tolerance.';
     if (it.type === 'vertical') return 'Top leans ' + (v > 0 ? 'right' : 'left') + ' by ' + a + '°.';
     return (v > 0 ? 'Right' : 'Left') + ' side is ' + a + '° high. Lower the ' + (v > 0 ? 'right' : 'left') + ' side or raise the ' + (v > 0 ? 'left' : 'right') + '.';
@@ -274,14 +287,16 @@
 
     var items = visibleItems();
     var shown = items.slice(0, state.limit);
-    var nOk = items.filter(function (it) { return statusOf(itemValue(it)) === 'ok'; }).length;
+    var sure = items.filter(function (it) { return itemStatus(it) !== 'unsure'; });
+    var nOk = sure.filter(function (it) { return itemStatus(it) === 'ok'; }).length;
+    var nUnsure = items.length - sure.length;
     $('summary').textContent = items.length
-      ? nOk + ' of ' + items.length + ' items level (within ±' + settings.tol.toFixed(1) + '°)'
+      ? nOk + ' of ' + sure.length + ' items level (within ±' + settings.tol.toFixed(1) + '°)' + (nUnsure ? ', ' + nUnsure + ' unsure' : '')
       : 'No straight edges found. Try Measure a line.';
     list.innerHTML = '';
     var counters = { rect: 0, edge: 0, vertical: 0 };
     shown.forEach(function (it, idx) {
-      var v = itemValue(it), st = statusOf(v);
+      var v = itemValue(it), st = itemStatus(it);
       counters[it.type]++;
       it._label = idx + 1;
       var li = document.createElement('li');
@@ -292,7 +307,7 @@
         '<span class="name">' + itemName(it, counters[it.type]) + '</span>' +
         '<span class="deg c-' + st + '">' + fmtDeg(v) + '</span>' +
         '<span class="desc">' + itemDesc(it, v) + lowConf + '</span>';
-      if (state.selected === idx && it.type !== 'vertical' && st !== 'ok') {
+      if (state.selected === idx && it.type !== 'vertical' && st !== 'ok' && st !== 'unsure') {
         var fix = document.createElement('span');
         fix.className = 'fix';
         var w0 = state.widths[idx] || '';
@@ -339,7 +354,7 @@
       }
       var items = visibleItems().slice(0, state.limit);
       items.forEach(function (it, idx) {
-        var v = itemValue(it), col = COLORS[statusOf(v)];
+        var v = itemValue(it), col = COLORS[itemStatus(it)];
         var sel = state.selected === idx, dim = state.selected >= 0 && !sel;
         ctx.globalAlpha = dim ? 0.25 : 1;
         var ids = it.hsegs.concat(it.vsegs);

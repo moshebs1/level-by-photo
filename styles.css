@@ -87,3 +87,4 @@ button, select, input, label.big { font: inherit; }
 .help { color: var(--muted); font-size: 14px; margin: 6px 0; }
 .help.small { font-size: 12px; margin-top: 30px; }
 .calrow { display: flex; gap: 8px; margin-top: 8px; }
+.c-unsure { color: #8fa1b3; } .b-unsure { background: #8fa1b3; }
