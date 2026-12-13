@@ -201,10 +201,11 @@
     $('pitchReadout').classList.toggle('ok', okPitch);
     // Rotate the guide using the current sensor estimate.
     line.style.transform = 'rotate(' + roll.toFixed(2) + 'deg)';
-    line.classList.add('ok');
+    line.classList.toggle('ok', okRoll);
     if (cam.mode === 'calib') hint.textContent = 'One-time setup: stand in front of a door, fit both sides of the frame on screen from top to bottom, and take the photo';
     else hint.textContent = Math.abs(rp.pitch) > 15 ? 'Aimed steeply ' + (rp.pitch > 0 ? 'up' : 'down') + '. Readings are more precise aiming straight at the wall.'
-      : 'The green line estimates level. Drag it onto an edge to compare, or take the photo.';
+      : okRoll ? 'Phone level. Drag the green line onto an edge to compare.'
+      : 'Rotate the phone until the red line turns green.';
   }
   // Wait until the phone stops moving (or give up after 1.5 s) so the sensor reading and
   // the picture belong to the same moment.

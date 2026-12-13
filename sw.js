@@ -1,5 +1,5 @@
 /* Offline support: cache the app shell, serve it cache-first. Bump VERSION on release. */
-var VERSION = 'level-v10';
+var VERSION = 'level-v11';
 var FILES = ['./', 'index.html', 'styles.css', 'app.js', 'cv.js', 'worker.js', 'manifest.webmanifest',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-512-maskable.png'];
 self.addEventListener('install', function (e) {

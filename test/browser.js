@@ -106,7 +106,18 @@ async function test(page) {
     await page.waitForTimeout(350);
   };
   await open();
+  // A steady simulated phone with a known roll correction exercises both colors.
+  for (const [offset, expected] of [[0,'--ok'],[1,'--bad'],[-1,'--bad'],[0.2,'--ok']]) {
+    await page.evaluate(value => { window.__levelApp.settings.rollOffset = value; },offset);
+    await page.waitForFunction(color => {
+      const line = document.querySelector('#levelLine');
+      const hex = getComputedStyle(line).getPropertyValue(color).trim();
+      const rgb = hex.slice(1).match(/../g).map(pair => parseInt(pair,16));
+      return getComputedStyle(line,'::before').borderTopColor === 'rgb(' + rgb.join(', ') + ')';
+    },expected);
+  }
   await page.evaluate(() => {
+    window.__levelApp.settings.rollOffset = null;
     document.querySelector('#btnShutter').click();
     document.querySelector('#btnCamBack').click();
   });
