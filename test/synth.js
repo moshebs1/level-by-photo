@@ -1,0 +1,53 @@
+// Renders a synthetic wall photo with known object tilts and a known camera pose.
+'use strict';
+const DEG = Math.PI / 180;
+function rng(seed) { let s = seed >>> 0; return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
+
+function render(opts) {
+  const { W, H, focal35 = 26, roll = 0, pitch = 0, yaw = 0, objects, seed = 1, noise = 3, ss = 3 } = opts;
+  const f = focal35 / 43.27 * Math.hypot(W, H), cx = W / 2, cy = H / 2;
+  // camera-from-world: R = Rz(roll) * Rx(pitch) * Ry(yaw)   (world: X right, Y down, Z into wall)
+  const cr = Math.cos(roll * DEG), sr = Math.sin(roll * DEG), cp = Math.cos(pitch * DEG), sp = Math.sin(pitch * DEG);
+  const cyw = Math.cos(yaw * DEG), syw = Math.sin(yaw * DEG);
+  const Rz = [[cr, -sr, 0], [sr, cr, 0], [0, 0, 1]];
+  // pitch + = camera aims up: a world point above (negative Y) moves toward the image centre
+  const Rx = [[1, 0, 0], [0, cp, sp], [0, -sp, cp]];
+  const Ry = [[cyw, 0, -syw], [0, 1, 0], [syw, 0, cyw]];
+  const mul = (A, B) => A.map((r, i) => B[0].map((_, j) => r[0] * B[0][j] + r[1] * B[1][j] + r[2] * B[2][j]));
+  const R = mul(Rz, mul(Rx, Ry));
+  const gravity = [R[0][1], R[1][1], R[2][1]];
+  const D = 3; // metres to the wall
+  const rnd = rng(seed);
+  const img = new Uint8ClampedArray(W * H * 4);
+  for (let v = 0; v < H; v++) for (let u = 0; u < W; u++) {
+    let acc = 0;
+    for (let a = 0; a < ss; a++) for (let b = 0; b < ss; b++) {
+      const rc = [(u + (b + 0.5) / ss - 0.5 - cx) / f, (v + (a + 0.5) / ss - 0.5 - cy) / f, 1];
+      // world ray = R^T rc
+      const rw = [R[0][0] * rc[0] + R[1][0] * rc[1] + R[2][0] * rc[2], R[0][1] * rc[0] + R[1][1] * rc[1] + R[2][1] * rc[2], R[0][2] * rc[0] + R[1][2] * rc[1] + R[2][2] * rc[2]];
+      const t = D / rw[2];
+      acc += shade(rw[0] * t, rw[1] * t, objects);
+    }
+    let val = acc / (ss * ss);
+    // gaussian-ish noise
+    val += noise * ((rnd() + rnd() + rnd() - 1.5) * 2);
+    const i = (v * W + u) * 4;
+    img[i] = img[i + 1] = img[i + 2] = val; img[i + 3] = 255;
+  }
+  return { rgba: img, W, H, gravity, focal35 };
+}
+
+function shade(X, Y, objects) {
+  let c = 185 + 10 * Math.sin(X * 0.7) + 8 * Y; // wall
+  for (const o of objects) {
+    const t = o.tilt * DEG, dx = X - o.x, dy = Y - o.y;
+    const lx = dx * Math.cos(t) - dy * Math.sin(t), ly = dx * Math.sin(t) + dy * Math.cos(t);
+    if (Math.abs(lx) <= o.w / 2 && Math.abs(ly) <= o.h / 2) {
+      c = o.color;
+      if (o.border && Math.abs(lx) <= o.w / 2 - o.border && Math.abs(ly) <= o.h / 2 - o.border) c = o.inner;
+    }
+  }
+  return c;
+}
+
+module.exports = { render };

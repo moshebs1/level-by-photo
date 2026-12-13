@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Level by Photo</title>
+  <meta name="theme-color" content="#0f1720">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Level">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- Home -->
+  <section id="home" class="screen active">
+    <header class="brand">
+      <div class="logo" aria-hidden="true"><span></span></div>
+      <h1>Level by Photo</h1>
+      <p class="sub">Checks frames, shelves and cabinets with geometry, not guesswork.</p>
+    </header>
+    <div class="actions">
+      <button id="btnCamera" class="big primary">Take photo</button>
+      <label class="big secondary" for="fileInput">Choose photo</label>
+      <input id="fileInput" type="file" accept="image/*" hidden>
+    </div>
+    <ul class="tips">
+      <li>Stand square to the wall and hold the phone upright.</li>
+      <li>Taking the photo in this app records the phone's tilt sensor, which gives true horizontal.</li>
+      <li>For a photo from your gallery, true horizontal comes from door frames and wall corners.</li>
+    </ul>
+    <button id="btnSettings" class="link">Settings</button>
+  </section>
+
+  <!-- Camera -->
+  <section id="camera" class="screen">
+    <video id="video" playsinline muted autoplay></video>
+    <div class="reticle" aria-hidden="true">
+      <div class="hline" id="horizonLine"></div>
+      <div class="cross"></div>
+    </div>
+    <div class="camhud">
+      <div id="rollReadout" class="pill">Roll –</div>
+      <div id="pitchReadout" class="pill">Aim –</div>
+    </div>
+    <div class="camhint" id="camHint">Hold the phone upright, facing the wall</div>
+    <div class="cambar">
+      <button id="btnCamBack" class="round ghost" aria-label="Back">✕</button>
+      <button id="btnShutter" class="shutter" aria-label="Take photo"></button>
+      <span class="round spacer"></span>
+    </div>
+  </section>
+
+  <!-- Results -->
+  <section id="results" class="screen">
+    <div class="topbar">
+      <button id="btnBack" class="round ghost" aria-label="Back">‹</button>
+      <div class="title">Results</div>
+      <button id="btnMeasure" class="chip">Measure a line</button>
+    </div>
+    <div class="stage" id="stage">
+      <canvas id="view"></canvas>
+      <div id="busy" class="busy"><div class="spinner"></div><span>Finding lines…</span></div>
+    </div>
+    <div class="panel">
+      <div class="refrow">
+        <label for="refSelect">True horizontal from</label>
+        <select id="refSelect">
+          <option value="sensor">Phone tilt sensor</option>
+          <option value="auto">Door frames and wall corners</option>
+          <option value="image">Edges of the photo</option>
+        </select>
+      </div>
+      <div id="refNote" class="note"></div>
+      <div id="manualReadout" class="manual hidden"></div>
+      <div id="summary" class="summary"></div>
+      <ol id="itemList" class="items"></ol>
+      <button id="btnMore" class="link hidden">Show more</button>
+      <label class="toggle"><input type="checkbox" id="chkAllLines"> Show every detected line</label>
+    </div>
+  </section>
+
+  <!-- Settings -->
+  <section id="settings" class="screen">
+    <div class="topbar">
+      <button id="btnSettingsBack" class="round ghost" aria-label="Back">‹</button>
+      <div class="title">Settings</div>
+      <span class="round spacer"></span>
+    </div>
+    <div class="form">
+      <label>Level tolerance <b id="tolValue">0.5°</b>
+        <input type="range" id="tolRange" min="0.1" max="3" step="0.1" value="0.5">
+      </label>
+      <p class="help">Within this many degrees counts as level. 0.5° is about 2.6 mm over 30 cm.</p>
+
+      <label>Camera focal length (35 mm equivalent)
+        <input type="number" id="focalInput" min="10" max="200" step="1" value="26">
+      </label>
+      <p class="help">Read from the photo when it has camera info. Most phone main cameras are 24 to 28 mm. Only matters for lines far from the centre.</p>
+
+      <h3>Tilt sensor calibration</h3>
+      <p class="help">Phone sensors can be off by a few tenths of a degree. Lay the phone flat on a table and tap Step 1. Then turn it half a turn on the same spot and tap Step 2. The table does not need to be level.</p>
+      <div class="calrow">
+        <button id="btnCal1" class="chip">Step 1</button>
+        <button id="btnCal2" class="chip" disabled>Step 2</button>
+        <button id="btnCalReset" class="chip ghost">Reset</button>
+      </div>
+      <p id="calStatus" class="help"></p>
+      <p class="help small">Everything runs on your phone. Photos are never uploaded.</p>
+    </div>
+  </section>
+
+  <script src="cv.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

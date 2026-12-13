@@ -1,0 +1,795 @@
+/*
+ * LevelCV: deterministic line detection and tilt measurement.
+ * No machine learning. Same input -> same output, every time.
+ *
+ * Pipeline:
+ *   1. grayscale + downscale to a working size
+ *   2. Gaussian blur, Sobel gradients
+ *   3. Canny edges (non-max suppression with sub-pixel offsets, hysteresis)
+ *   4. Orientation-restricted Hough transform (near-horizontal and near-vertical only)
+ *   5. Segment extraction along Hough peaks, total-least-squares refit
+ *   6. Geometry: tilt of each segment against true horizontal, using a gravity
+ *      vector (from the phone sensor, from the scene's verticals, or the image axes)
+ *      and a pinhole camera model, which removes the keystone effect of a phone
+ *      pointed up or down.
+ *
+ * Works in the browser (window.LevelCV / worker self.LevelCV) and in Node (module.exports).
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.LevelCV = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  var DEG = Math.PI / 180;
+
+  // ---------------------------------------------------------------- image ops
+
+  function rgbaToGray(rgba, w, h) {
+    var g = new Float32Array(w * h);
+    for (var i = 0, j = 0; i < g.length; i++, j += 4) {
+      g[i] = 0.299 * rgba[j] + 0.587 * rgba[j + 1] + 0.114 * rgba[j + 2];
+    }
+    return g;
+  }
+
+  // Area-average downscale so the longest side is <= maxDim.
+  function downscale(src, w, h, maxDim) {
+    var s = Math.min(1, maxDim / Math.max(w, h));
+    if (s >= 1) return { data: src, w: w, h: h, scale: 1 };
+    var nw = Math.max(1, Math.round(w * s)), nh = Math.max(1, Math.round(h * s));
+    var sx = w / nw, sy = h / nh;
+    var out = new Float32Array(nw * nh);
+    for (var y = 0; y < nh; y++) {
+      var y0 = y * sy, y1 = y0 + sy;
+      for (var x = 0; x < nw; x++) {
+        var x0 = x * sx, x1 = x0 + sx;
+        var acc = 0, wsum = 0;
+        for (var yy = Math.floor(y0); yy < Math.ceil(y1) && yy < h; yy++) {
+          var wy = Math.min(yy + 1, y1) - Math.max(yy, y0);
+          if (wy <= 0) continue;
+          var row = yy * w;
+          for (var xx = Math.floor(x0); xx < Math.ceil(x1) && xx < w; xx++) {
+            var wx = Math.min(xx + 1, x1) - Math.max(xx, x0);
+            if (wx <= 0) continue;
+            acc += src[row + xx] * wx * wy;
+            wsum += wx * wy;
+          }
+        }
+        out[y * nw + x] = acc / wsum;
+      }
+    }
+    return { data: out, w: nw, h: nh, scale: nw / w };
+  }
+
+  function gaussianBlur(src, w, h, sigma) {
+    var r = Math.max(1, Math.ceil(sigma * 3));
+    var k = new Float32Array(2 * r + 1), ks = 0, i;
+    for (i = -r; i <= r; i++) { k[i + r] = Math.exp(-(i * i) / (2 * sigma * sigma)); ks += k[i + r]; }
+    for (i = 0; i < k.length; i++) k[i] /= ks;
+    var tmp = new Float32Array(w * h), out = new Float32Array(w * h), x, y, j, acc, xx, yy;
+    for (y = 0; y < h; y++) {
+      var row = y * w;
+      for (x = 0; x < w; x++) {
+        acc = 0;
+        for (j = -r; j <= r; j++) {
+          xx = x + j; if (xx < 0) xx = 0; else if (xx >= w) xx = w - 1;
+          acc += src[row + xx] * k[j + r];
+        }
+        tmp[row + x] = acc;
+      }
+    }
+    for (y = 0; y < h; y++) {
+      for (x = 0; x < w; x++) {
+        acc = 0;
+        for (j = -r; j <= r; j++) {
+          yy = y + j; if (yy < 0) yy = 0; else if (yy >= h) yy = h - 1;
+          acc += tmp[yy * w + x] * k[j + r];
+        }
+        out[y * w + x] = acc;
+      }
+    }
+    return out;
+  }
+
+  function sobel(src, w, h) {
+    var gx = new Float32Array(w * h), gy = new Float32Array(w * h), mag = new Float32Array(w * h);
+    for (var y = 1; y < h - 1; y++) {
+      for (var x = 1; x < w - 1; x++) {
+        var i = y * w + x;
+        var a = src[i - w - 1], b = src[i - w], c = src[i - w + 1];
+        var d = src[i - 1], f = src[i + 1];
+        var g = src[i + w - 1], hh = src[i + w], ii = src[i + w + 1];
+        var sx = (c + 2 * f + ii) - (a + 2 * d + g);
+        var sy = (g + 2 * hh + ii) - (a + 2 * b + c);
+        gx[i] = sx; gy[i] = sy; mag[i] = Math.sqrt(sx * sx + sy * sy);
+      }
+    }
+    return { gx: gx, gy: gy, mag: mag };
+  }
+
+  function percentile(arr, p) {
+    var max = 0, i;
+    for (i = 0; i < arr.length; i++) if (arr[i] > max) max = arr[i];
+    if (max === 0) return 0;
+    var bins = 2048, hist = new Uint32Array(bins), n = 0;
+    for (i = 0; i < arr.length; i++) {
+      if (arr[i] > 0) { hist[Math.min(bins - 1, Math.floor(arr[i] / max * bins))]++; n++; }
+    }
+    var target = p * n, c = 0;
+    for (i = 0; i < bins; i++) { c += hist[i]; if (c >= target) return (i + 0.5) / bins * max; }
+    return max;
+  }
+
+  // Canny with sub-pixel edge positions (parabolic fit of magnitude across the edge).
+  function canny(grad, w, h, opts) {
+    var gx = grad.gx, gy = grad.gy, mag = grad.mag;
+    var high = Math.max(percentile(mag, opts.highPercentile), opts.minGradient);
+    var low = high * opts.lowRatio;
+    var nms = new Float32Array(w * h);
+    var subx = new Float32Array(w * h), suby = new Float32Array(w * h);
+    var t22 = Math.tan(22.5 * DEG), t67 = Math.tan(67.5 * DEG);
+    for (var y = 2; y < h - 2; y++) {
+      for (var x = 2; x < w - 2; x++) {
+        var i = y * w + x, m = mag[i];
+        if (m < low) continue;
+        var ax = Math.abs(gx[i]), ay = Math.abs(gy[i]), m1, m2, o1, o2;
+        if (ay <= ax * t22) { o1 = i - 1; o2 = i + 1; }                // gradient ~horizontal
+        else if (ay >= ax * t67) { o1 = i - w; o2 = i + w; }           // gradient ~vertical
+        else if ((gx[i] > 0) === (gy[i] > 0)) { o1 = i - w - 1; o2 = i + w + 1; }
+        else { o1 = i - w + 1; o2 = i + w - 1; }
+        m1 = mag[o1]; m2 = mag[o2];
+        if (m < m1 || m <= m2) continue;
+        nms[i] = m;
+        var den = m1 - 2 * m + m2, off = den < 0 ? 0.5 * (m1 - m2) / den : 0;
+        if (off > 0.5) off = 0.5; else if (off < -0.5) off = -0.5;
+        var dx = (o2 - i) % w; if (dx > 1) dx -= w; if (dx < -1) dx += w;
+        var dy = Math.round((o2 - i - dx) / w);
+        subx[i] = x + off * dx; suby[i] = y + off * dy;
+      }
+    }
+    var edges = new Uint8Array(w * h), stack = [];
+    for (var k = 0; k < nms.length; k++) {
+      if (nms[k] >= high && !edges[k]) {
+        edges[k] = 1; stack.push(k);
+        while (stack.length) {
+          var p = stack.pop();
+          for (var ny = -1; ny <= 1; ny++) for (var nx = -1; nx <= 1; nx++) {
+            var q = p + ny * w + nx;
+            if (q > 0 && q < nms.length && !edges[q] && nms[q] >= low) { edges[q] = 1; stack.push(q); }
+          }
+        }
+      }
+    }
+    return { edges: edges, subx: subx, suby: suby };
+  }
+
+  // ---------------------------------------------------------- line fitting
+
+  function emptyMoments() { return { n: 0, sx: 0, sy: 0, sxx: 0, sxy: 0, syy: 0 }; }
+  function addPoint(m, x, y) { m.n++; m.sx += x; m.sy += y; m.sxx += x * x; m.sxy += x * y; m.syy += y * y; }
+  function mergeMoments(a, b) {
+    return { n: a.n + b.n, sx: a.sx + b.sx, sy: a.sy + b.sy, sxx: a.sxx + b.sxx, sxy: a.sxy + b.sxy, syy: a.syy + b.syy };
+  }
+  // Total least squares fit: returns centroid, unit direction, perpendicular RMS.
+  function fitMoments(m) {
+    var cx = m.sx / m.n, cy = m.sy / m.n;
+    var cxx = m.sxx / m.n - cx * cx, cyy = m.syy / m.n - cy * cy, cxy = m.sxy / m.n - cx * cy;
+    var tr = cxx + cyy, det = cxx * cyy - cxy * cxy;
+    var disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
+    var l1 = tr / 2 + disc, l2 = Math.max(0, tr / 2 - disc);
+    var dx, dy;
+    if (Math.abs(cxy) > 1e-12) { dx = l1 - cyy; dy = cxy; } else if (cxx >= cyy) { dx = 1; dy = 0; } else { dx = 0; dy = 1; }
+    var len = Math.hypot(dx, dy); dx /= len; dy /= len;
+    return { cx: cx, cy: cy, dx: dx, dy: dy, rms: Math.sqrt(l2), spread: l1 };
+  }
+
+  // ------------------------------------------------------- Hough + segments
+
+  function detectSegmentsGray(gray, w, h, options) {
+    var opts = Object.assign({
+      maxDim: 1000, sigma: 1.0, highPercentile: 0.85, lowRatio: 0.4, minGradient: 12,
+      angleWindow: 25,         // degrees around horizontal/vertical that are considered
+      thetaStep: 0.25,         // Hough angle resolution, degrees
+      voteSpread: 6,           // each edge pixel votes within +-this many degrees of its gradient
+      minLenFrac: 0.05,        // min segment length as fraction of the longer side
+      maxGap: 6,               // px gap allowed inside one segment (working scale)
+      band: 1.6,               // px distance to the line for a pixel to belong
+      maxSegments: 200
+    }, options || {});
+
+    var ds = downscale(gray, w, h, opts.maxDim);
+    var W = ds.w, H = ds.h, scale = ds.scale;
+    var blurred = gaussianBlur(ds.data, W, H, opts.sigma);
+    var grad = sobel(blurred, W, H);
+    var cn = canny(grad, W, H, opts);
+    var edges = cn.edges, subx = cn.subx, suby = cn.suby, gx = grad.gx, gy = grad.gy;
+
+    // Collect edge pixels with an orientation inside the windows.
+    var aw = opts.angleWindow;
+    // theta index range: vertical lines have normal theta in [-aw, aw];
+    // horizontal lines have normal theta in [90-aw, 90+aw].
+    var thMin = -aw, thMax = 90 + aw, step = opts.thetaStep;
+    var nTheta = Math.round((thMax - thMin) / step) + 1;
+    var diag = Math.ceil(Math.hypot(W, H));
+    var nRho = 2 * diag + 1;
+    var cosT = new Float32Array(nTheta), sinT = new Float32Array(nTheta);
+    for (var t = 0; t < nTheta; t++) { var a = (thMin + t * step) * DEG; cosT[t] = Math.cos(a); sinT[t] = Math.sin(a); }
+    var acc = new Int32Array(nTheta * nRho);
+
+    var px = [], py = [], pth = [], pidx = [];
+    var spreadBins = Math.round(opts.voteSpread / step);
+    for (var i = 0; i < edges.length; i++) {
+      if (!edges[i]) continue;
+      var th = Math.atan2(gy[i], gx[i]) / DEG; // normal direction, (-180,180]
+      if (th < -90) th += 180; else if (th >= 90) th -= 180; // [-90,90)
+      var cls;
+      if (th >= -aw - opts.voteSpread && th <= aw + opts.voteSpread) cls = 'v';
+      else {
+        if (th < 0) th += 180; // [0,180)
+        if (th >= 90 - aw - opts.voteSpread && th <= 90 + aw + opts.voteSpread) cls = 'h'; else continue;
+      }
+      var tc = Math.round((th - thMin) / step);
+      var x = subx[i], y = suby[i];
+      px.push(x); py.push(y); pth.push(th); pidx.push(i);
+      var t0 = Math.max(0, tc - spreadBins), t1 = Math.min(nTheta - 1, tc + spreadBins);
+      for (var tt = t0; tt <= t1; tt++) {
+        var thv = thMin + tt * step;
+        if (thv > aw && thv < 90 - aw) continue;
+        var r = Math.round(x * cosT[tt] + y * sinT[tt]) + diag;
+        acc[tt * nRho + r]++;
+      }
+    }
+    var nPts = px.length;
+    // pixel lookup grid: point index per pixel (one edge point per pixel)
+    var grid = new Int32Array(W * H).fill(-1);
+    for (var p = 0; p < nPts; p++) grid[pidx[p]] = p;
+    var used = new Uint8Array(nPts);
+    var stamp = new Int32Array(nPts), stampCounter = 0;
+
+    var minLen = opts.minLenFrac * Math.max(W, H);
+    var minVotes = Math.max(10, Math.floor(minLen * 0.6));
+
+    // Local maxima in the accumulator.
+    var peaks = [];
+    for (t = 0; t < nTheta; t++) {
+      var thv2 = thMin + t * step;
+      if (thv2 > aw && thv2 < 90 - aw) continue;
+      for (var rr = 1; rr < nRho - 1; rr++) {
+        var v = acc[t * nRho + rr];
+        if (v < minVotes) continue;
+        var isMax = true;
+        for (var dt = -4; dt <= 4 && isMax; dt++) {
+          var t2 = t + dt; if (t2 < 0 || t2 >= nTheta) continue;
+          for (var dr = -2; dr <= 2; dr++) {
+            if (!dt && !dr) continue;
+            var v2 = acc[t2 * nRho + rr + dr];
+            if (v2 > v || (v2 === v && (dt * nRho + dr) < 0)) { isMax = false; break; }
+          }
+        }
+        if (isMax) peaks.push({ t: t, r: rr - diag, v: v });
+      }
+    }
+    peaks.sort(function (A, B) { return B.v - A.v || A.t - B.t || A.r - B.r; });
+
+    // Walk along a line (normal angle thetaDeg, offset rho) and gather unused edge points
+    // within `band`, grouped into runs separated by gaps > maxGap.
+    function gatherRuns(cx0, cy0, dx, dy, band, orientTh) {
+      // line through (cx0,cy0) with unit direction (dx,dy); normal (-dy,dx)
+      var nx = -dy, ny = dx;
+      // parameter range clipped to the image
+      var tmin = -Infinity, tmax = Infinity;
+      if (Math.abs(dx) > 1e-9) { var ta = (0 - cx0) / dx, tb = (W - 1 - cx0) / dx; tmin = Math.max(tmin, Math.min(ta, tb)); tmax = Math.min(tmax, Math.max(ta, tb)); }
+      if (Math.abs(dy) > 1e-9) { var tc2 = (0 - cy0) / dy, td = (H - 1 - cy0) / dy; tmin = Math.max(tmin, Math.min(tc2, td)); tmax = Math.min(tmax, Math.max(tc2, td)); }
+      if (!(tmax > tmin)) return [];
+      var runs = [], cur = null, lastT = -Infinity, b = Math.ceil(band) + 1;
+      stampCounter++;
+      for (var s = Math.ceil(tmin); s <= Math.floor(tmax); s++) {
+        var bx = cx0 + s * dx, by = cy0 + s * dy, found = [];
+        for (var o = -b; o <= b; o++) {
+          var qx = Math.round(bx + o * nx), qy = Math.round(by + o * ny);
+          if (qx < 0 || qy < 0 || qx >= W || qy >= H) continue;
+          var pi = grid[qy * W + qx];
+          if (pi < 0 || used[pi]) continue;
+          var dist = (px[pi] - cx0) * nx + (py[pi] - cy0) * ny;
+          if (Math.abs(dist) > band) continue;
+          var dth = Math.abs(pth[pi] - orientTh); if (dth > 90) dth = 180 - dth;
+          if (dth > 12) continue;
+          found.push(pi);
+        }
+        if (found.length) {
+          if (!cur || s - lastT > opts.maxGap) { cur = { pts: [], t0: s, t1: s }; runs.push(cur); }
+          for (var f = 0; f < found.length; f++) if (stamp[found[f]] !== stampCounter) { stamp[found[f]] = stampCounter; cur.pts.push(found[f]); }
+          cur.t1 = s; lastT = s;
+        }
+      }
+      return runs;
+    }
+
+    function momentsOf(pts) { var m = emptyMoments(); for (var k = 0; k < pts.length; k++) addPoint(m, px[pts[k]], py[pts[k]]); return m; }
+
+    var segs = [];
+    for (var pk = 0; pk < peaks.length && segs.length < opts.maxSegments; pk++) {
+      var P = peaks[pk];
+      var thDeg = thMin + P.t * step, thr = thDeg * DEG;
+      var c = Math.cos(thr), sn = Math.sin(thr);
+      var ox = P.r * c, oy = P.r * sn;            // closest point of the line to origin
+      var ldx = -sn, ldy = c;                       // line direction
+      var runs = gatherRuns(ox, oy, ldx, ldy, opts.band + 1.2, thDeg);
+      for (var ri = 0; ri < runs.length; ri++) {
+        var run = runs[ri];
+        if (run.t1 - run.t0 < minLen || run.pts.length < minLen * 0.5) continue;
+        // refit, then regather along the refined line
+        var fit = fitMoments(momentsOf(run.pts));
+        var runs2 = gatherRuns(fit.cx, fit.cy, fit.dx, fit.dy, opts.band, thDeg);
+        // choose the run that overlaps the original centroid best (largest point count containing it)
+        var best = null;
+        for (var r2 = 0; r2 < runs2.length; r2++) {
+          if (!best || runs2[r2].pts.length > best.pts.length) best = runs2[r2];
+        }
+        if (!best || best.t1 - best.t0 < minLen || best.pts.length < (best.t1 - best.t0) * 0.5) continue;
+        var m = momentsOf(best.pts);
+        var f2 = fitMoments(m);
+        for (var u = 0; u < best.pts.length; u++) used[best.pts[u]] = 1;
+        // endpoints: project extreme points on the fitted line
+        var tmin2 = Infinity, tmax2 = -Infinity, sumT2 = 0;
+        for (u = 0; u < best.pts.length; u++) {
+          var tp = (px[best.pts[u]] - f2.cx) * f2.dx + (py[best.pts[u]] - f2.cy) * f2.dy;
+          if (tp < tmin2) tmin2 = tp; if (tp > tmax2) tmax2 = tp; sumT2 += tp * tp;
+        }
+        var inv = 1 / scale;
+        var seg = {
+          x1: (f2.cx + tmin2 * f2.dx) * inv, y1: (f2.cy + tmin2 * f2.dy) * inv,
+          x2: (f2.cx + tmax2 * f2.dx) * inv, y2: (f2.cy + tmax2 * f2.dy) * inv,
+          n: best.pts.length,
+          rms: f2.rms * inv,
+          // 1-sigma angular uncertainty of the fit, degrees
+          sigmaDeg: Math.atan2(Math.max(f2.rms, 0.05), Math.sqrt(Math.max(sumT2, 1))) / DEG,
+          kind: Math.abs(f2.dx) >= Math.abs(f2.dy) ? 'h' : 'v',
+          moments: scaleMoments(m, inv)
+        };
+        normalizeDirection(seg);
+        seg.length = Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1);
+        segs.push(seg);
+      }
+    }
+    return { segments: segs, width: w, height: h, workScale: scale, edgeCount: nPts };
+  }
+
+  function scaleMoments(m, k) {
+    return { n: m.n, sx: m.sx * k, sy: m.sy * k, sxx: m.sxx * k * k, sxy: m.sxy * k * k, syy: m.syy * k * k };
+  }
+
+  // Horizontal segments run left->right, vertical segments run top->bottom.
+  function normalizeDirection(s) {
+    var swap = s.kind === 'h' ? s.x2 < s.x1 : s.y2 < s.y1;
+    if (swap) { var tx = s.x1, ty = s.y1; s.x1 = s.x2; s.y1 = s.y2; s.x2 = tx; s.y2 = ty; }
+  }
+
+  function detectSegments(rgba, w, h, options) {
+    return detectSegmentsGray(rgbaToGray(rgba, w, h), w, h, options);
+  }
+
+  // Merge segments that lie on the same line and overlap or touch.
+  function mergeCollinear(segs, diag) {
+    var out = segs.slice();
+    var changed = true;
+    while (changed) {
+      changed = false;
+      outer:
+      for (var i = 0; i < out.length; i++) {
+        for (var j = i + 1; j < out.length; j++) {
+          var a = out[i], b = out[j];
+          if (a.kind !== b.kind) continue;
+          var aa = Math.atan2(a.y2 - a.y1, a.x2 - a.x1), ba = Math.atan2(b.y2 - b.y1, b.x2 - b.x1);
+          var da = Math.abs(aa - ba); if (da > Math.PI) da = 2 * Math.PI - da;
+          if (da > 1.0 * DEG) continue;
+          var ux = Math.cos(aa), uy = Math.sin(aa), nx = -uy, ny = ux;
+          var d1 = Math.abs((b.x1 - a.x1) * nx + (b.y1 - a.y1) * ny);
+          var d2 = Math.abs((b.x2 - a.x1) * nx + (b.y2 - a.y1) * ny);
+          var tol = Math.max(2, diag * 0.002);
+          if (d1 > tol || d2 > tol) continue;
+          var ta1 = 0, ta2 = (a.x2 - a.x1) * ux + (a.y2 - a.y1) * uy;
+          var tb1 = (b.x1 - a.x1) * ux + (b.y1 - a.y1) * uy, tb2 = (b.x2 - a.x1) * ux + (b.y2 - a.y1) * uy;
+          var gap = Math.max(tb1, ta1) - Math.min(tb2, ta2);
+          if (gap > diag * 0.01) continue;
+          out[i] = combine(a, b);
+          out.splice(j, 1);
+          changed = true;
+          break outer;
+        }
+      }
+    }
+    return out;
+  }
+
+  function combine(a, b) {
+    var m = mergeMoments(a.moments, b.moments), f = fitMoments(m);
+    var pts = [[a.x1, a.y1], [a.x2, a.y2], [b.x1, b.y1], [b.x2, b.y2]];
+    var tmin = Infinity, tmax = -Infinity;
+    pts.forEach(function (p) { var t = (p[0] - f.cx) * f.dx + (p[1] - f.cy) * f.dy; if (t < tmin) tmin = t; if (t > tmax) tmax = t; });
+    var s = {
+      x1: f.cx + tmin * f.dx, y1: f.cy + tmin * f.dy, x2: f.cx + tmax * f.dx, y2: f.cy + tmax * f.dy,
+      n: m.n, rms: f.rms, kind: a.kind, moments: m,
+      sigmaDeg: Math.min(a.sigmaDeg, b.sigmaDeg) * 0.9
+    };
+    normalizeDirection(s);
+    s.length = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+    return s;
+  }
+
+  // ----------------------------------------------------------- 3D geometry
+
+  function v3(x, y, z) { return [x, y, z]; }
+  function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+  function cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+  function norm(a) { var l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+  function scl(a, k) { return [a[0] * k, a[1] * k, a[2] * k]; }
+  function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+
+  // Camera: pinhole, principal point at image centre. f in pixels.
+  // focal35: 35mm-equivalent focal length (diagonal convention). Phones are ~24-28mm.
+  function makeCamera(w, h, focal35) {
+    var diag = Math.hypot(w, h);
+    return { w: w, h: h, cx: w / 2, cy: h / 2, f: (focal35 || 26) / 43.27 * diag, focal35: focal35 || 26 };
+  }
+  function ray(cam, u, v) { return [(u - cam.cx) / cam.f, (v - cam.cy) / cam.f, 1]; }
+
+  // Gravity in camera coordinates (x right, y down, z forward) from DeviceOrientation
+  // beta/gamma (degrees) and the screen orientation angle (degrees).
+  // Derived from the W3C spec: device-frame gravity = (sin g cos b, -sin b, -cos g cos b).
+  function deviceGravity(betaDeg, gammaDeg) {
+    var b = betaDeg * DEG, g = gammaDeg * DEG;
+    return [Math.sin(g) * Math.cos(b), -Math.sin(b), -Math.cos(g) * Math.cos(b)];
+  }
+  function gravityFromOrientation(betaDeg, gammaDeg, screenAngleDeg) {
+    return deviceToCamera(deviceGravity(betaDeg, gammaDeg), screenAngleDeg);
+  }
+  // Device frame (x right, y up, z out of the screen) -> back-camera image frame
+  // (x right, y down, z forward), for the given screen orientation angle.
+  function deviceToCamera(gd, screenAngleDeg) {
+    var a = (screenAngleDeg || 0) * DEG;
+    var gdx = gd[0], gdy = gd[1], gdz = gd[2];
+    var ux = gdx, uy = -gdy; // portrait image coords
+    var x = ux * Math.cos(a) + uy * Math.sin(a);
+    var y = -ux * Math.sin(a) + uy * Math.cos(a);
+    return norm([x, y, -gdz]);
+  }
+
+  // roll: angle (degrees, clockwise on screen) at which true horizontal appears in the image.
+  // pitch: degrees the camera is aimed above horizontal.
+  function rollPitch(g) {
+    return { roll: Math.atan2(-g[0], g[1]) / DEG, pitch: Math.asin(Math.max(-1, Math.min(1, -g[2]))) / DEG };
+  }
+
+  // Robust estimate of gravity from near-vertical segments: every 3D vertical line's
+  // image plane contains the gravity direction, so gravity is the vector most
+  // perpendicular to all their plane normals (smallest eigenvector, IRLS with Cauchy weights).
+  function gravityFromVerticals(segs, cam) {
+    var vs = segs.filter(function (s) { return s.kind === 'v'; });
+    if (vs.length < 2) return null;
+    var ns = vs.map(function (s) { return norm(cross(ray(cam, s.x1, s.y1), ray(cam, s.x2, s.y2))); });
+    var wts = vs.map(function (s) { return s.length; });
+    var g = [0, 1, 0];
+    var scale = 0.02; // ~1.1 deg
+    for (var it = 0; it < 15; it++) {
+      var M = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], tw = 0;
+      for (var i = 0; i < ns.length; i++) {
+        var r = dot(ns[i], g) / scale;
+        var w = wts[i] / (1 + r * r);
+        tw += w;
+        for (var a = 0; a < 3; a++) for (var b = 0; b < 3; b++) M[a][b] += w * ns[i][a] * ns[i][b];
+      }
+      var e = smallestEigenvector(M);
+      if (e[1] < 0) e = scl(e, -1);
+      g = e;
+      if (it === 4) scale = 0.01;
+    }
+    // count how many verticals agree within ~1 degree
+    var support = 0, supportLen = 0, ids = [];
+    for (var k = 0; k < ns.length; k++) if (Math.abs(dot(ns[k], g)) < 0.0175) { support++; supportLen += wts[k]; ids.push(vs[k].id); }
+    if (support < 2) return null;
+    return { g: g, support: support, supportLen: supportLen, ids: ids };
+  }
+
+  // Jacobi eigen-decomposition for a symmetric 3x3; returns eigenvector of smallest eigenvalue.
+  function smallestEigenvector(A) {
+    var a = [A[0].slice(), A[1].slice(), A[2].slice()];
+    var V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    for (var sweep = 0; sweep < 50; sweep++) {
+      var off = a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2];
+      if (off < 1e-30) break;
+      for (var p = 0; p < 2; p++) for (var q = p + 1; q < 3; q++) {
+        if (Math.abs(a[p][q]) < 1e-300) continue;
+        var theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+        var t = (theta >= 0 ? 1 : -1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
+        var c = 1 / Math.sqrt(t * t + 1), s = t * c;
+        for (var k = 0; k < 3; k++) {
+          var akp = a[k][p], akq = a[k][q];
+          a[k][p] = c * akp - s * akq; a[k][q] = s * akp + c * akq;
+        }
+        for (k = 0; k < 3; k++) {
+          var apk = a[p][k], aqk = a[q][k];
+          a[p][k] = c * apk - s * aqk; a[q][k] = s * apk + c * aqk;
+        }
+        for (k = 0; k < 3; k++) {
+          var vkp = V[k][p], vkq = V[k][q];
+          V[k][p] = c * vkp - s * vkq; V[k][q] = s * vkp + c * vkq;
+        }
+      }
+    }
+    var idx = 0;
+    if (a[1][1] < a[idx][idx]) idx = 1;
+    if (a[2][2] < a[idx][idx]) idx = 2;
+    return norm([V[0][idx], V[1][idx], V[2][idx]]);
+  }
+
+  // Frame of reference on the wall: g (down), wall normal w (assumed: the wall faces the
+  // camera horizontally, i.e. the photo is taken straight on, any up/down aim), h (right).
+  function wallFrame(g, wallNormal) {
+    g = norm(g);
+    var z = wallNormal || [0, 0, 1];
+    var w = norm(sub(z, scl(g, dot(z, g))));
+    var h = norm(cross(g, w));
+    if (h[0] < 0) h = scl(h, -1);
+    return { g: g, w: w, h: h };
+  }
+
+  // Tilt of an image segment as a line on the wall.
+  // kind 'h': degrees, + = right end higher. kind 'v': degrees, + = top leans right.
+  function segmentTilt(cam, frame, x1, y1, x2, y2, kind) {
+    var n = cross(ray(cam, x1, y1), ray(cam, x2, y2));
+    var d = norm(cross(n, frame.w));
+    if (kind === 'h') {
+      if (dot(d, frame.h) < 0) d = scl(d, -1);
+      return Math.asin(Math.max(-1, Math.min(1, -dot(d, frame.g)))) / DEG;
+    }
+    if (dot(d, frame.g) > 0) d = scl(d, -1); // point up
+    return Math.asin(Math.max(-1, Math.min(1, dot(d, frame.h)))) / DEG;
+  }
+
+  // ------------------------------------------------------------- items
+
+  // Group segments into items: rectangles (frames, cabinets, windows), then lone edges.
+  function buildItems(segs, cam, frame) {
+    var diag = Math.hypot(cam.w, cam.h);
+    segs.forEach(function (s, i) {
+      s.id = i;
+      s.tilt = segmentTilt(cam, frame, s.x1, s.y1, s.x2, s.y2, s.kind);
+    });
+    var hs = segs.filter(function (s) { return s.kind === 'h'; });
+    var vs = segs.filter(function (s) { return s.kind === 'v'; });
+    function yAt(s, x) { return s.y1 + (s.y2 - s.y1) * (x - s.x1) / ((s.x2 - s.x1) || 1e-9); }
+    function xAt(s, y) { return s.x1 + (s.x2 - s.x1) * (y - s.y1) / ((s.y2 - s.y1) || 1e-9); }
+    var tol = diag * 0.025;
+
+    var rects = [];
+    for (var i = 0; i < hs.length; i++) for (var j = 0; j < hs.length; j++) {
+      var top = hs[i], bot = hs[j];
+      if (i === j) continue;
+      var L = Math.max(top.x1, bot.x1), R = Math.min(top.x2, bot.x2);
+      var shorter = Math.min(top.length, bot.length);
+      if (R - L < 0.6 * shorter) continue;
+      if (Math.max(top.length, bot.length) > 1.6 * shorter) continue;
+      var mid = (L + R) / 2, gapY = yAt(bot, mid) - yAt(top, mid);
+      if (gapY < diag * 0.04) continue;
+      // find left and right sides
+      var xl = (top.x1 + bot.x1) / 2, xr = (top.x2 + bot.x2) / 2;
+      var yt = yAt(top, mid), yb = yAt(bot, mid);
+      var left = null, right = null;
+      for (var k = 0; k < vs.length; k++) {
+        var v = vs[k];
+        var cover = Math.min(v.y2, yb) - Math.max(v.y1, yt);
+        if (cover < 0.5 * gapY) continue;
+        var vx = xAt(v, (yt + yb) / 2);
+        if (Math.abs(vx - xl) < tol && (!left || v.length > left.length)) left = v;
+        if (Math.abs(vx - xr) < tol && (!right || v.length > right.length)) right = v;
+      }
+      if (!left || !right || left === right) continue;
+      rects.push({ top: top, bot: bot, left: left, right: right, area: (xr - xl) * gapY });
+    }
+    rects.sort(function (a, b) { return b.area - a.area; });
+    var usedSeg = {}, items = [];
+    var chosen = [];
+    rects.forEach(function (r) {
+      var ids = [r.top.id, r.bot.id, r.left.id, r.right.id];
+      if (ids.some(function (id) { return usedSeg[id]; })) {
+        // nested inside an already chosen rectangle? absorb its segments into that item
+        return;
+      }
+      var bx = { x0: Math.min(r.left.x1, r.left.x2), x1: Math.max(r.right.x1, r.right.x2), y0: Math.min(r.top.y1, r.top.y2), y1: Math.max(r.bot.y1, r.bot.y2) };
+      for (var c = 0; c < chosen.length; c++) {
+        var cb = chosen[c].box;
+        if (bx.x0 >= cb.x0 - tol && bx.x1 <= cb.x1 + tol && bx.y0 >= cb.y0 - tol && bx.y1 <= cb.y1 + tol) {
+          ids.forEach(function (id) { usedSeg[id] = true; });
+          chosen[c].inner.push(r);
+          return;
+        }
+      }
+      ids.forEach(function (id) { usedSeg[id] = true; });
+      chosen.push({ r: r, box: bx, inner: [] });
+    });
+    chosen.forEach(function (c) {
+      var r = c.r;
+      var hsegs = [r.top, r.bot], vsegs = [r.left, r.right];
+      c.inner.forEach(function (ir) { hsegs.push(ir.top, ir.bot); vsegs.push(ir.left, ir.right); });
+      items.push(makeItem('rect', hsegs, vsegs, c.box));
+    });
+
+    // edges that sit inside a frame (picture border, mat, glass) belong to that frame
+    function inside(s, b) {
+      return Math.min(s.x1, s.x2) >= b.x0 - tol && Math.max(s.x1, s.x2) <= b.x1 + tol &&
+             Math.min(s.y1, s.y2) >= b.y0 - tol && Math.max(s.y1, s.y2) <= b.y1 + tol;
+    }
+    chosen.forEach(function (c) {
+      c.extraH = []; c.extraV = [];
+      segs.forEach(function (s) {
+        if (usedSeg[s.id] || !inside(s, c.box)) return;
+        usedSeg[s.id] = true;
+        (s.kind === 'h' ? c.extraH : c.extraV).push(s);
+      });
+    });
+    chosen.forEach(function (c, ci) {
+      var it = items[ci];
+      c.extraH.forEach(function (s) { it.inner.push(s.id); });
+      c.extraV.forEach(function (s) { it.inner.push(s.id); });
+    });
+
+    // remaining horizontals: group close parallel edges (e.g. shelf top + bottom)
+    var restH = hs.filter(function (s) { return !usedSeg[s.id]; }).sort(function (a, b) { return b.length - a.length; });
+    var groups = [];
+    restH.forEach(function (s) {
+      for (var g = 0; g < groups.length; g++) {
+        var base = groups[g][0];
+        var L2 = Math.max(base.x1, s.x1), R2 = Math.min(base.x2, s.x2);
+        if (R2 - L2 < 0.5 * s.length || Math.abs(base.tilt - s.tilt) > 1.5) continue;
+        var m2 = (L2 + R2) / 2;
+        if (Math.abs(yAt(base, m2) - yAt(s, m2)) < diag * 0.03) { groups[g].push(s); return; }
+      }
+      groups.push([s]);
+    });
+    groups.forEach(function (g) { items.push(makeItem('edge', g, [], null)); });
+
+    // remaining verticals: group close parallel edges (both sides of a door post or cabinet side)
+    var restV = vs.filter(function (s) { return !usedSeg[s.id]; }).sort(function (a, b) { return b.length - a.length; });
+    var vgroups = [];
+    restV.forEach(function (s) {
+      for (var g = 0; g < vgroups.length; g++) {
+        var base = vgroups[g][0];
+        var T = Math.max(base.y1, s.y1), B = Math.min(base.y2, s.y2);
+        if (B - T < 0.5 * s.length || Math.abs(base.tilt - s.tilt) > 1.5) continue;
+        var m2 = (T + B) / 2;
+        if (Math.abs(xAt(base, m2) - xAt(s, m2)) < diag * 0.03) { vgroups[g].push(s); return; }
+      }
+      vgroups.push([s]);
+    });
+    vgroups.forEach(function (g) { items.push(makeItem('vertical', [], g, null)); });
+
+    var order = { rect: 0, edge: 1, vertical: 2 };
+    items.sort(function (a, b) { return order[a.type] - order[b.type] || b.weight - a.weight; });
+    return items;
+  }
+
+  function makeItem(type, hsegs, vsegs, box) {
+    function wmean(list) {
+      var tw = 0, acc = 0, sig = 0;
+      list.forEach(function (s) { tw += s.length; acc += s.tilt * s.length; });
+      list.forEach(function (s) { sig += Math.pow(s.length / tw, 2) * s.sigmaDeg * s.sigmaDeg; });
+      return tw ? { tilt: acc / tw, sigma: Math.sqrt(sig), len: tw } : null;
+    }
+    var hm = wmean(hsegs), vm = wmean(vsegs);
+    var item = {
+      type: type, hsegs: hsegs.map(function (s) { return s.id; }), vsegs: vsegs.map(function (s) { return s.id; }),
+      box: box, inner: [], tilt: null, sigma: null, lean: null, weight: (hm ? hm.len : 0) + (vm ? vm.len : 0)
+    };
+    if (hm) { item.tilt = hm.tilt; item.sigma = hm.sigma; }
+    if (vm) { item.lean = vm.tilt; if (!hm) item.sigma = vm.sigma; }
+    // frames: combine horizontal edges and the rotation implied by the sides
+    if (type === 'rect' && hm && vm) {
+      item.combined = (hm.tilt * hm.len + (-vm.tilt) * vm.len) / (hm.len + vm.len);
+    }
+    return item;
+  }
+
+  function planeNormal(cam, s) { return norm(cross(ray(cam, s.x1, s.y1), ray(cam, s.x2, s.y2))); }
+
+  // Yaw (degrees) of the wall normal around gravity, relative to the camera's forward
+  // direction, from one rectangle. Returns null when the rectangle is too small for its
+  // vanishing points to be trusted.
+  function rectWallYaw(cam, frame, segs, item) {
+    var byId = function (id) { return segs[id]; };
+    var hs = item.hsegs.map(byId), vs = item.vsegs.map(byId);
+    if (hs.length < 2 || vs.length < 2) return null;
+    function yawOf(top, bot, left, right) {
+      var dh = cross(planeNormal(cam, top), planeNormal(cam, bot));
+      var dv = cross(planeNormal(cam, left), planeNormal(cam, right));
+      var w = cross(dh, dv);
+      w = sub(w, scl(frame.g, dot(w, frame.g)));
+      w = norm(w);
+      if (w[2] < 0) w = scl(w, -1);
+      // yaw relative to the straight-on normal frame.w, signed around g
+      var s = dot(cross(frame.w, w), frame.g), c = dot(frame.w, w);
+      return Math.atan2(s, c) / DEG;
+    }
+    var top = hs[0], bot = hs[1], left = vs[0], right = vs[1];
+    var y0 = yawOf(top, bot, left, right);
+    // sensitivity: rotate each edge by its fit uncertainty and see how far the yaw moves
+    function rot(sg, ang) {
+      var cx = (sg.x1 + sg.x2) / 2, cy = (sg.y1 + sg.y2) / 2, c = Math.cos(ang), sn = Math.sin(ang);
+      function r(x, y) { var dx = x - cx, dy = y - cy; return [cx + dx * c - dy * sn, cy + dx * sn + dy * c]; }
+      var p1 = r(sg.x1, sg.y1), p2 = r(sg.x2, sg.y2);
+      return { x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1] };
+    }
+    var var_ = 0;
+    [[0, top], [1, bot], [2, left], [3, right]].forEach(function (pair) {
+      var sg = pair[1], d = Math.max(sg.sigmaDeg, 0.01) * DEG;
+      var args = [top, bot, left, right]; args[pair[0]] = rot(sg, d);
+      var dy = yawOf(args[0], args[1], args[2], args[3]) - y0;
+      var_ += dy * dy;
+    });
+    return { yaw: y0, sigma: Math.sqrt(var_) };
+  }
+
+  function estimateWall(items, segs, cam, frame) {
+    var ests = [];
+    items.forEach(function (it) {
+      if (it.type !== 'rect') return;
+      var e = rectWallYaw(cam, frame, segs, it);
+      if (e && isFinite(e.yaw) && e.sigma < 3) ests.push(e);
+    });
+    if (!ests.length) return null;
+    // inverse-variance weighted median
+    ests.sort(function (a, b) { return a.yaw - b.yaw; });
+    var tw = 0; ests.forEach(function (e) { e.wt = 1 / Math.max(e.sigma * e.sigma, 0.01); tw += e.wt; });
+    var acc = 0, yaw = ests[0].yaw;
+    for (var i = 0; i < ests.length; i++) { acc += ests[i].wt; if (acc >= tw / 2) { yaw = ests[i].yaw; break; } }
+    var sig = 1 / Math.sqrt(tw);
+    if (Math.abs(yaw) < Math.max(1, 2 * sig)) return null; // squarely facing the wall already
+    var c = Math.cos(yaw * DEG), s = Math.sin(yaw * DEG);
+    // rotate frame.w around g by yaw (Rodrigues)
+    var g = frame.g, w0 = frame.w, k = cross(g, w0);
+    var w = norm([w0[0] * c + k[0] * s, w0[1] * c + k[1] * s, w0[2] * c + k[2] * s]);
+    return { w: w, yaw: yaw, sigma: sig, count: ests.length };
+  }
+
+  // Full analysis given detected segments and a reference.
+  // ref: { mode: 'sensor'|'auto'|'image', gravity?: [x,y,z] }
+  function analyze(det, ref, focal35) {
+    var cam = makeCamera(det.width, det.height, focal35);
+    var diag = Math.hypot(det.width, det.height);
+    var segs = mergeCollinear(det.segments.map(function (s) { return Object.assign({}, s); }), diag);
+    var g = [0, 1, 0], used = 'image', note = '', refIds = [];
+    if (ref && ref.mode === 'sensor' && ref.gravity) { g = ref.gravity; used = 'sensor'; }
+    else if (ref && ref.mode === 'auto') {
+      // Sides of frames are what the user is checking, so they must not set the reference.
+      var pre = buildItems(segs, cam, wallFrame(g)), skip = {};
+      pre.forEach(function (it) { if (it.type === 'rect') it.vsegs.concat(it.inner).forEach(function (id) { skip[id] = true; }); });
+      var est = gravityFromVerticals(segs.filter(function (s) { return !skip[s.id]; }), cam);
+      if (est) { g = est.g; used = 'auto'; note = est.support + ' vertical lines agree'; refIds = est.ids; }
+      else note = 'Not enough vertical lines; using the photo edges instead';
+    }
+    var frame = wallFrame(g);
+    var items = buildItems(segs, cam, frame);
+    // Photos taken at an angle to the wall: each detected frame/cabinet gives the wall's
+    // orientation through its two vanishing points (top/bottom edges meet at one,
+    // left/right sides at the other). If they agree, re-measure everything on that wall.
+    var wall = estimateWall(items, segs, cam, frame);
+    if (wall) {
+      frame = wallFrame(g, wall.w);
+      items = buildItems(segs, cam, frame);
+      note = (note ? note + '. ' : '') + 'Wall is ' + Math.abs(wall.yaw).toFixed(1) + '° off square to the camera, corrected using ' + wall.count + (wall.count === 1 ? ' frame' : ' frames');
+    }
+    var refSet = {}; refIds.forEach(function (id) { refSet[id] = true; });
+    items.forEach(function (it) { it.isReference = it.type === 'vertical' && it.vsegs.some(function (id) { return refSet[id]; }); });
+    var rp = rollPitch(frame.g);
+    return { segments: segs, items: items, camera: cam, frame: frame, reference: used, note: note, roll: rp.roll, pitch: rp.pitch, wallYaw: wall ? wall.yaw : 0 };
+  }
+
+  return {
+    rgbaToGray: rgbaToGray, detectSegments: detectSegments, detectSegmentsGray: detectSegmentsGray,
+    analyze: analyze, segmentTilt: segmentTilt, wallFrame: wallFrame, makeCamera: makeCamera,
+    gravityFromOrientation: gravityFromOrientation, deviceGravity: deviceGravity, deviceToCamera: deviceToCamera, gravityFromVerticals: gravityFromVerticals,
+    rollPitch: rollPitch, mergeCollinear: mergeCollinear,
+    _internal: { cross: cross, dot: dot, norm: norm, ray: ray, fitMoments: fitMoments }
+  };
+});
