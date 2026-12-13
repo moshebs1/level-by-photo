@@ -75,6 +75,10 @@
       </div>
       <div id="refNote" class="note"></div>
       <div id="manualReadout" class="manual hidden"></div>
+      <div class="saverow">
+        <button id="btnSavePhoto" class="chip">Save photo</button>
+        <button id="btnSaveMarked" class="chip">Save with lines</button>
+      </div>
       <div id="summary" class="summary"></div>
       <ol id="itemList" class="items"></ol>
       <button id="btnMore" class="link hidden">Show more</button>
@@ -99,6 +103,9 @@
         <input type="number" id="focalInput" min="10" max="200" step="1" value="26">
       </label>
       <p class="help">Read from the photo when it has camera info. Most phone main cameras are 24 to 28 mm. Only matters for lines far from the centre.</p>
+
+      <label class="check"><input type="checkbox" id="chkAutoSave"> Save every photo I take to the phone</label>
+      <p class="help">Photos saved by the app keep the tilt sensor reading, so opening one later with Choose photo gives the same result.</p>
 
       <h3>Tilt sensor calibration</h3>
       <p class="help">Phone sensors can be off by a few tenths of a degree. Lay the phone flat on a table and tap Step 1. Then turn it half a turn on the same spot and tap Step 2. The table does not need to be level.</p>

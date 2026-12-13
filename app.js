@@ -13,7 +13,8 @@
   var settings = {
     tol: store.get('tol', 0.5),
     focal: store.get('focal', 26),
-    bias: store.get('bias', null) // {x, y} accelerometer bias in g units (device frame)
+    bias: store.get('bias', null), // {x, y} accelerometer bias in g units (device frame)
+    autoSave: store.get('autoSave', true)
   };
 
   // ------------------------------------------------------------ screens
@@ -119,17 +120,19 @@
     if (g && portraitScreen !== portraitFrame) { g = null; sensorNote = 'The camera picture was turned relative to the screen, so the tilt sensor was not used.'; }
     closeCamera();
     // video streams are usually cropped 16:9 from the sensor; ~28 mm equivalent
-    startAnalysis(c, { gravity: g, focal35: settings.focal + 2, focalSource: 'guess', sensorNote: sensorNote });
+    startAnalysis(c, { gravity: g, focal35: settings.focal + 2, focalSource: 'guess', sensorNote: sensorNote, original: c, fresh: true });
+    if (settings.autoSave) savePhoto();
   }
 
   // ------------------------------------------------------------ file input
   function onFile(file) {
     if (!file) return;
     file.arrayBuffer().then(function (buf) {
-      var f35 = readFocal35(buf);
+      var tag = readLevelTag(buf);
+      var f35 = tag && tag.f35 || readFocal35(buf);
       var make = window.createImageBitmap ? createImageBitmap(file, { imageOrientation: 'from-image' }).catch(function () { return loadImg(file); }) : loadImg(file);
       return make.then(function (bmp) {
-        startAnalysis(bmp, { gravity: null, focal35: f35 || settings.focal, focalSource: f35 ? 'photo' : 'guess' });
+        startAnalysis(bmp, { gravity: tag ? tag.g : null, focal35: f35 || settings.focal, focalSource: f35 ? 'photo' : 'guess', original: bmp, name: file.name });
       });
     }).catch(function (e) { alertish('Could not open that photo: ' + e.message); });
   }
@@ -138,6 +141,93 @@
       var img = new Image(); img.onload = function () { res(img); }; img.onerror = rej;
       img.src = URL.createObjectURL(file);
     });
+  }
+
+  // ------------------------------------------------------------ saving
+  // Photos saved by the app carry the capture's gravity vector and focal length in a JPEG
+  // comment (COM) segment, so re-opening them reproduces the same measurement.
+  var TAG = 'LevelByPhoto v1 ';
+  function readLevelTag(buf) {
+    try {
+      var d = new DataView(buf), off = 2;
+      if (d.getUint16(0) !== 0xFFD8) return null;
+      while (off + 4 < d.byteLength) {
+        var marker = d.getUint16(off), len = d.getUint16(off + 2);
+        if (marker === 0xFFFE) {
+          var txt = new TextDecoder().decode(new Uint8Array(buf, off + 4, len - 2));
+          if (txt.indexOf(TAG) === 0) {
+            var o = JSON.parse(txt.slice(TAG.length));
+            return { g: o.g || null, f35: o.f35 || null };
+          }
+        }
+        if (marker === 0xFFDA || (marker & 0xFF00) !== 0xFF00) break;
+        off += 2 + len;
+      }
+    } catch (e) {}
+    return null;
+  }
+  function addLevelTag(blob, info) {
+    return blob.arrayBuffer().then(function (buf) {
+      var body = new TextEncoder().encode(TAG + JSON.stringify(info));
+      var seg = new Uint8Array(4 + body.length);
+      seg[0] = 0xFF; seg[1] = 0xFE; seg[2] = (body.length + 2) >> 8; seg[3] = (body.length + 2) & 255;
+      seg.set(body, 4);
+      var src = new Uint8Array(buf);
+      return new Blob([src.slice(0, 2), seg, src.slice(2)], { type: 'image/jpeg' });
+    });
+  }
+  function stamp() {
+    var d = new Date(), p = function (n) { return String(n).padStart(2, '0'); };
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  }
+  function deliver(blob, name) {
+    var isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    var file = new File([blob], name, { type: 'image/jpeg' });
+    if (isIOS && navigator.canShare && navigator.canShare({ files: [file] })) {
+      // iOS: the share sheet has "Save Image", which puts it in Photos
+      return navigator.share({ files: [file] }).catch(function () {});
+    }
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 10000);
+    toast('Saved ' + name);
+  }
+  function canvasOf(src) {
+    if (src instanceof HTMLCanvasElement) return src;
+    var c = document.createElement('canvas');
+    c.width = src.naturalWidth || src.width; c.height = src.naturalHeight || src.height;
+    c.getContext('2d').drawImage(src, 0, 0); return c;
+  }
+  function savePhoto() {
+    if (!state) return;
+    var c = canvasOf(state.original || state.canvas);
+    c.toBlob(function (blob) {
+      addLevelTag(blob, { g: state.gravity, f35: state.focal35 }).then(function (b) { deliver(b, 'level_' + stamp() + '.jpg'); });
+    }, 'image/jpeg', 0.95);
+  }
+  function saveMarked() {
+    if (!state || !state.result) return;
+    var c = document.createElement('canvas');
+    c.width = state.w; c.height = state.h;
+    var unit = Math.max(1, Math.max(state.w, state.h) / 700); // lines and badges readable at full size
+    drawTo(c, 1, 0, 0, unit);
+    var ctx = c.getContext('2d');
+    // caption with the result list
+    var items = visibleItems().slice(0, state.limit);
+    var lines = items.map(function (it, i) { return (i + 1) + '  ' + fmtDeg(itemValue(it)) + (itemStatus(it) === 'unsure' ? ' (unsure)' : ''); });
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    var fs = 14 * unit, pad = 8 * unit;
+    ctx.font = 'bold ' + fs + 'px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+    var boxH = pad * 2 + lines.length * fs * 1.3, top = c.height - boxH;
+    ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(0, top, 150 * unit, boxH);
+    lines.forEach(function (t, i) { ctx.fillStyle = COLORS[itemStatus(items[i])]; ctx.fillText(t, pad, top + pad + i * fs * 1.3); });
+    c.toBlob(function (blob) { deliver(blob, 'level_' + stamp() + '_marked.jpg'); }, 'image/jpeg', 0.92);
+  }
+  function toast(msg) {
+    var n = $('refNote'); if (!n) return;
+    var old = n.textContent; n.textContent = msg;
+    setTimeout(function () { if (n.textContent === msg) renderPanel(); }, 2500);
   }
 
   // Minimal EXIF reader: FocalLengthIn35mmFilm (tag 0xA405).
@@ -193,7 +283,8 @@
     state = {
       canvas: c, w: c.width, h: c.height, det: null, gravity: meta.gravity, focal35: meta.focal35,
       focalSource: meta.focalSource, sensorNote: meta.sensorNote || '', result: null, selected: -1,
-      manual: null, showAll: false, limit: 8, ref: meta.gravity ? 'sensor' : 'auto', widths: {}
+      manual: null, showAll: false, limit: 8, ref: meta.gravity ? 'sensor' : 'auto', widths: {},
+      original: meta.original || null
     };
     $('refSelect').querySelector('option[value=sensor]').disabled = !meta.gravity;
     $('refSelect').value = state.ref;
@@ -338,24 +429,28 @@
   }
   function draw() {
     if (!state) return;
-    var cv = $('view'), ctx = cv.getContext('2d');
+    var cv = $('view');
     var s = Math.min(cv.width / state.w, cv.height / state.h);
     view.scale = s; view.ox = (cv.width - state.w * s) / 2; view.oy = (cv.height - state.h * s) / 2;
+    drawTo(cv, s, view.ox, view.oy, view.dpr / s, true);
+  }
+  // px: size of one display unit in image pixels
+  function drawTo(cv, s, ox, oy, px, interactive) {
+    var ctx = cv.getContext('2d');
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = '#05090d'; ctx.fillRect(0, 0, cv.width, cv.height);
-    ctx.setTransform(s, 0, 0, s, view.ox, view.oy);
+    ctx.setTransform(s, 0, 0, s, ox, oy);
     ctx.drawImage(state.canvas, 0, 0);
     var r = state.result;
-    var px = 1 / s * view.dpr; // one CSS pixel in image units
     if (r) {
-      if (state.showAll) {
+      if (state.showAll && interactive) {
         ctx.lineWidth = 1.5 * px; ctx.strokeStyle = 'rgba(79,179,255,.8)';
         r.segments.forEach(function (sg) { line(ctx, sg); });
       }
       var items = visibleItems().slice(0, state.limit);
       items.forEach(function (it, idx) {
         var v = itemValue(it), col = COLORS[itemStatus(it)];
-        var sel = state.selected === idx, dim = state.selected >= 0 && !sel;
+        var sel = interactive && state.selected === idx, dim = interactive && state.selected >= 0 && !sel;
         ctx.globalAlpha = dim ? 0.25 : 1;
         var ids = it.hsegs.concat(it.vsegs);
         ctx.lineCap = 'round';
@@ -372,7 +467,7 @@
         ctx.globalAlpha = 1;
       });
     }
-    if (state.manual) drawManual(ctx, px);
+    if (state.manual && interactive) drawManual(ctx, px);
   }
   function line(ctx, sg) { ctx.beginPath(); ctx.moveTo(sg.x1, sg.y1); ctx.lineTo(sg.x2, sg.y2); ctx.stroke(); }
   function badge(ctx, x, y, text, col, px) {
@@ -518,6 +613,10 @@
   $('focalInput').addEventListener('change', function (e) {
     var v = parseFloat(e.target.value); if (v > 5 && v < 400) { settings.focal = v; store.set('focal', v); }
   });
+  $('btnSavePhoto').addEventListener('click', savePhoto);
+  $('btnSaveMarked').addEventListener('click', saveMarked);
+  $('chkAutoSave').checked = settings.autoSave;
+  $('chkAutoSave').addEventListener('change', function (e) { settings.autoSave = e.target.checked; store.set('autoSave', settings.autoSave); });
   $('btnCal1').addEventListener('click', function () { calTap(1); });
   $('btnCal2').addEventListener('click', function () { calTap(2); });
   $('btnCalReset').addEventListener('click', function () { settings.bias = null; store.set('bias', null); renderCal(); });

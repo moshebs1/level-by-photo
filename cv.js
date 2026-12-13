@@ -744,7 +744,7 @@
     var acc = 0, yaw = ests[0].yaw;
     for (var i = 0; i < ests.length; i++) { acc += ests[i].wt; if (acc >= tw / 2) { yaw = ests[i].yaw; break; } }
     var sig = 1 / Math.sqrt(tw);
-    if (Math.abs(yaw) < Math.max(1, 2 * sig)) return null; // squarely facing the wall already
+    if (Math.abs(yaw) < Math.max(1, 2 * sig)) return { square: true, count: ests.length }; // facing the wall squarely
     var c = Math.cos(yaw * DEG), s = Math.sin(yaw * DEG);
     // rotate frame.w around g by yaw (Rodrigues)
     var g = frame.g, w0 = frame.w, k = cross(g, w0);
@@ -777,7 +777,7 @@
     });
     if (!ests.length) return null;
     var mkWall = function (yaw, count, single) {
-      if (Math.abs(yaw) < 1.5) return null;
+      if (Math.abs(yaw) < 1.5) return { square: true, count: count };
       var c = Math.cos(yaw * DEG), sn = Math.sin(yaw * DEG), k = cross(frame.g, frame.w);
       var w = norm([frame.w[0] * c + k[0] * sn, frame.w[1] * c + k[1] * sn, frame.w[2] * c + k[2] * sn]);
       return { w: w, yaw: yaw, count: count, fromLines: true, single: single || null };
@@ -824,6 +824,8 @@
     // orientation through its two vanishing points (top/bottom edges meet at one,
     // left/right sides at the other). If they agree, re-measure everything on that wall.
     var wall = estimateWall(items, segs, cam, frame) || estimateWallFromLines(items, segs, cam, frame);
+    var wallKnown = !!wall;
+    if (wall && wall.square) wall = null;
     if (wall) {
       frame = wallFrame(g, wall.w);
       items = buildItems(segs, cam, frame);
@@ -839,7 +841,7 @@
     // perspective alone could explain when the wall angle could not be measured.
     items.forEach(function (it) {
       it.yawSens = 0;
-      if (wall || !it.hsegs.length) return;
+      if (wallKnown || !it.hsegs.length) return;
       var sg = segs[it.hsegs[0]], k = cross(frame.g, frame.w);
       var at = function (yd) {
         var c = Math.cos(yd * DEG), sn = Math.sin(yd * DEG);
