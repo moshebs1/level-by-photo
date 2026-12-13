@@ -13,5 +13,9 @@ const im = render({ W, H, roll: 1.2, pitch: 6, objects: [
 const raw = Buffer.alloc((W * 4 + 1) * H);
 for (let y = 0; y < H; y++) { raw[y * (W * 4 + 1)] = 0; Buffer.from(im.rgba.buffer).copy(raw, y * (W * 4 + 1) + 1, y * W * 4, (y + 1) * W * 4); }
 const ih = Buffer.alloc(13); ih.writeUInt32BE(W, 0); ih.writeUInt32BE(H, 4); ih[8] = 8; ih[9] = 6;
-fs.writeFileSync(process.argv[2], Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ih), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]));
-console.log('gravity', im.gravity.map(v => v.toFixed(5)).join(','));
+const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ih), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+module.exports = png;
+if (require.main === module) {
+  fs.writeFileSync(process.argv[2], png);
+  console.log('gravity', im.gravity.map(v => v.toFixed(5)).join(','));
+}

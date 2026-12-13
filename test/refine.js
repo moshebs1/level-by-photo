@@ -1,5 +1,5 @@
 // Full-resolution refinement: small frames in a large photo, with and without refinement.
-const CV = require('../cv.js'); const { render } = require('./synth.js');
+const CV = require('../cv.js'); const { render, subject } = require('./synth.js');
 const W = 2800, H = 2100;
 const objs = [
   { x: -0.9, y: -0.4, w: 0.22, h: 0.17, tilt: 0.6, color: 40, border: 0.02, inner: 150 },
@@ -11,7 +11,7 @@ for (const refine of [false, true]) {
   const t0 = Date.now();
   const det = CV.detectSegments(im.rgba, W, H, { refine });
   const r = CV.analyze(det, { mode: 'sensor', gravity: im.gravity }, 26);
-  const errs = objs.map(o => Math.min(...r.items.filter(i => i.tilt != null).map(i => Math.abs(i.tilt - o.tilt))));
+  const errs = objs.map(o => Math.abs((subject(im,r,o)?.tilt ?? Infinity) - o.tilt));
   console.log('refine', refine, (Date.now() - t0) + 'ms', 'refined segs', det.refined, 'errors', errs.map(e => e.toFixed(3)).join(' '));
   if (refine && Math.max(...errs) > 0.06) fail++;
 }

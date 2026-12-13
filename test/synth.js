@@ -40,7 +40,11 @@ function render(opts) {
     const i = (v * W + u) * 4;
     img[i] = img[i + 1] = img[i + 2] = val; img[i + 3] = 255;
   }
-  return { rgba: img, W, H, gravity, focal35 };
+  function project(x, y, z = D) {
+    const [u,v,depth] = R.map(row => row[0]*x + row[1]*y + row[2]*z);
+    return [cx + f*u/depth, cy + f*v/depth];
+  }
+  return { rgba: img, W, H, gravity, focal35, project };
 }
 
 function shade(X, Y, objects, base) {
@@ -56,4 +60,21 @@ function shade(X, Y, objects, base) {
   return c;
 }
 
-module.exports = { render };
+// Identify the subject by its projected center, independently of the measured tilt.
+function subject(im, result, object) {
+  const [x,y] = im.project(object.x,object.y);
+  const margin = Math.hypot(im.W,im.H) * 0.025;
+  return result.items.find(it => {
+    if (object.h > 0.1) {
+      const b = it.box;
+      return b && b.x0 < x && x < b.x1 && b.y0 < y && y < b.y1 &&
+        Math.abs((b.x0+b.x1)/2-x) < margin && Math.abs((b.y0+b.y1)/2-y) < margin;
+    }
+    return it.type === 'edge' && it.hsegs.some(id => {
+      const s = result.segments[id];
+      return s.x1 <= x && x <= s.x2 &&
+        Math.abs(y - s.y1 - (x-s.x1)*(s.y2-s.y1)/(s.x2-s.x1)) < margin;
+    });
+  });
+}
+module.exports = { render, subject };

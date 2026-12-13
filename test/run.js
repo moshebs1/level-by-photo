@@ -1,7 +1,7 @@
 'use strict';
 const path = require('path');
 const CV = require(path.join(__dirname, '..', 'cv.js'));
-const { render } = require('./synth.js');
+const { render, subject } = require('./synth.js');
 
 const scenes = [
   { name: 'straight on, level frame + tilted frame + shelf', cam: {}, objects: [
@@ -50,10 +50,11 @@ for (const sc of scenes) {
   for (const o of sc.objects) {
     if (o.h > 2 || o.clutter) continue; // door posts: checked via lean; clutter: not checked
     const want = o.tilt;
-    const best = res.items.filter(it => it.tilt != null).map(it => Math.abs(it.tilt - want)).sort((a, b) => a - b)[0];
+    const match = subject(im, res, o);
+    const best = match && Math.abs(match.tilt - want);
     const ok = best !== undefined && best < 0.15;
     if (!ok) fail++;
-    console.log(`  expect ${want.toFixed(2)} -> closest err ${best === undefined ? 'none' : best.toFixed(3)} ${ok ? 'OK' : 'FAIL'}`);
+    console.log(`  expect ${want.toFixed(2)} -> subject err ${best === undefined ? 'none' : best.toFixed(3)} ${ok ? 'OK' : 'FAIL'}`);
   }
 }
 console.log(fail ? `\n${fail} FAILED` : '\nALL OK');

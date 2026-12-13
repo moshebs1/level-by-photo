@@ -520,10 +520,10 @@
         var segs = mergeCollinear(detectRegion(gray, w, h, px - hf, py - hf, 2 * hf, 2 * hf), 2 * hf * 1.414);
         tiltSegments(segs, cam, frame);
         var s2 = selectAt(segs, cam, px, py, minBox);
-        if (s2 && (s2.type === 'rect' || !sel)) { sel = s2; break; }
+        if (s2 && (s2.type === 'rect' || !sel)) { sel = s2; sel.local = true; break; }
       }
     }
-    return sel ? measureSelection(sel, cam, frame) : null;
+    return sel ? resolveSelection(sel, result) : null;
   }
 
   // Merge segments that lie on the same line and overlap or touch.
@@ -767,6 +767,11 @@
       for (var c = 0; c < chosen.length; c++) {
         var cb = chosen[c].box;
         if (bx.x0 >= cb.x0 - tol && bx.x1 <= cb.x1 + tol && bx.y0 >= cb.y0 - tol && bx.y1 <= cb.y1 + tol) {
+          // Average aligned moldings only. An independently rotated inner
+          // picture must not bias its enclosing frame.
+          var outer = chosen[c].r;
+          if (Math.abs(r.top.tilt - outer.top.tilt) > 0.5 ||
+              Math.abs(r.left.tilt - outer.left.tilt) > 0.5) continue;
           ids.forEach(function (id) { usedSeg[id] = true; });
           chosen[c].inner.push(r);
           return;
@@ -853,6 +858,7 @@
     // frames: combine horizontal edges and the rotation implied by the sides
     if (type === 'rect' && hm && vm) {
       item.combined = (hm.tilt * hm.len + (-vm.tilt) * vm.len) / (hm.len + vm.len);
+      item.sigma = Math.hypot(hm.len * hm.sigma, vm.len * vm.sigma) / (hm.len + vm.len);
       item.disagree = Math.abs(hm.tilt + vm.tilt);
       item.hShare = hm.len / (hm.len + vm.len);
     }
@@ -1016,10 +1022,82 @@
     return out;
   }
 
-  // Re-measure an existing selection after the reference changed.
+  function markReferences(it, ids, refs) {
+    function uses(list) { return ids.some(function (id) { return list.indexOf(id) >= 0; }); }
+    it.isWallReference = uses(refs.wall);
+    it.isReference = uses(refs.gravity) || uses(refs.room);
+    it.referenceDependent = it.isReference || it.isWallReference;
+  }
+
+  // A crop has its own segment numbering. Recover full-image IDs from overlapping
+  // spans on the same line, never by comparing crop indices with global indices.
+  function segmentIds(sel, result) {
+    var ids = [];
+    sel.hsegs.concat(sel.vsegs).forEach(function (q) {
+      if (q.id != null && !sel.local) { ids.push(q.id); return; }
+      var h = q.kind === 'h', lo = h ? q.x1 : q.y1, hi = h ? q.x2 : q.y2;
+      result.segments.forEach(function (s) {
+        if (s.kind !== q.kind) return;
+        var a = Math.max(lo, h ? s.x1 : s.y1), b = Math.min(hi, h ? s.x2 : s.y2);
+        if (b - a < 0.5 * Math.min(q.length, s.length)) return;
+        function pos(l, x) {
+          return h ? l.y1 + (x-l.x1)*(l.y2-l.y1)/(l.x2-l.x1)
+                   : l.x1 + (x-l.y1)*(l.x2-l.x1)/(l.y2-l.y1);
+        }
+        if (Math.max(Math.abs(pos(q,a)-pos(s,a)), Math.abs(pos(q,b)-pos(s,b))) < 3) ids.push(s.id);
+      });
+    });
+    return ids;
+  }
+
+  function resolveSelection(sel, result) {
+    var ids = segmentIds(sel, result);
+    var match = result.items.find(function (it) {
+      if (it.type !== sel.type) return false;
+      var common = it.hsegs.concat(it.vsegs).filter(function (id) { return ids.indexOf(id) >= 0; });
+      if (!it.box) return common.length > 0;
+      var a = it.box, b = sel.box;
+      var area = Math.max(0, Math.min(a.x1,b.x1)-Math.max(a.x0,b.x0)) *
+        Math.max(0, Math.min(a.y1,b.y1)-Math.max(a.y0,b.y0));
+      var overlap = area / Math.max((a.x1-a.x0)*(a.y1-a.y0), (b.x1-b.x0)*(b.y1-b.y0));
+      if (common.length >= 2 && overlap > 0.65) return true;
+      // A tap can land on the inset molding or a three-sided subset of a
+      // foreshortened frame. Require supporting segments and similar orientation.
+      var inset = it.inner.filter(function (id) { return ids.indexOf(id) >= 0; });
+      if (overlap < 0.55 || inset.length + common.length < 3) return false;
+      var inner = remeasure(sel, result.camera, it.wall === 'side' ? result.sideFrame : result.frame);
+      return Math.abs(inner.value - it.value) < 0.2;
+    });
+    var plane = match && match.measurementFrame ||
+      (match && match.wall === 'side' ? result.sideFrame : result.frame);
+    var out = remeasure(sel, result.camera, plane);
+    out.local = !!sel.local;
+    if (match) {
+      out.key = match.key;
+      out.wall = match.wall;
+      out.measurementFrame = match.measurementFrame;
+      out.yawSigma = match.yawSigma;
+      ids = ids.concat(match.hsegs, match.vsegs, match.inner);
+      // Keep the scan's full edges unless a local measurement improves the fit.
+      if (!out.local || out.sigma >= match.sigma) {
+        ['value','sigma','disagree','hShare','yawSens'].forEach(function (k) { out[k] = match[k]; });
+      }
+    }
+    markReferences(out, ids, result.references);
+    if (match && match.measurementFrame) {
+      out.isWallReference = false;
+      out.referenceDependent = out.isReference;
+    }
+    return out;
+  }
+
   function remeasure(sel, cam, frame) {
-    tiltSegments(sel.hsegs.concat(sel.vsegs), cam, frame);
-    return measureSelection(sel, cam, frame);
+    var copy = Object.assign({}, sel);
+    function clone(q) { return Object.assign({}, q); }
+    copy.hsegs = sel.hsegs.map(clone);
+    copy.vsegs = sel.vsegs.map(clone);
+    tiltSegments(copy.hsegs.concat(copy.vsegs), cam, frame);
+    return measureSelection(copy, cam, frame);
   }
 
   // One-sigma uncertainty of a reading, degrees. ctx: { refSigma, yawSigma }.
@@ -1028,12 +1106,35 @@
   //  - perspective: unknown wall angle times how sensitive this edge is to it
   //  - disagreement: a box whose top/bottom and sides imply different rotations
   function uncertainty(item, ctx) {
-    var fit = Math.max(item.sigma || 0, 0.03);
-    var persp = (item.yawSens || 0) * ctx.yawSigma * (item.type === 'rect' ? (item.hShare == null ? 1 : item.hShare) : 1);
-    var dis = (item.disagree || 0) / 2;
+    var fit = Math.max(item.sigma == null ? 0 : item.sigma, 0.03);
+    var persp = (item.yawSens == null ? 0 : item.yawSens) * (item.yawSigma == null ? ctx.yawSigma : item.yawSigma) * (item.type === 'rect' ? (item.hShare == null ? 1 : item.hShare) : 1);
+    var dis = (item.disagree == null ? 0 : item.disagree) / 2;
     return { total: Math.sqrt(fit * fit + ctx.refSigma * ctx.refSigma + persp * persp + dis * dis), fit: fit, ref: ctx.refSigma, persp: persp, dis: dis };
   }
 
+
+  function verdict(value, u, tolerance) {
+    if (![value,u,tolerance].every(Number.isFinite) || u < 0 || tolerance < 0) return 'uncertain';
+    var a = Math.abs(value);
+    if (a + u <= tolerance) return 'level';
+    return a > tolerance + u ? 'off' : 'uncertain';
+  }
+
+  function evaluate(it, ctx) {
+    var unc = uncertainty(it, ctx), value = it.value;
+    var status = it.referenceDependent ? 'reference' : verdict(value, unc.total, ctx.tolerance);
+    var reasons = [];
+    if (status === 'reference') reasons.push('dependent');
+    if (status === 'uncertain') {
+      if (!Number.isFinite(value) || !Number.isFinite(unc.total)) reasons.push('invalid');
+      else reasons.push(['fit','ref','persp','dis'].sort(function (a,b) { return unc[b]-unc[a]; })[0]);
+    }
+    var action = null;
+    if (status === 'off' && it.type !== 'vertical') action = value > 0 ? 'lower-right' : 'lower-left';
+    return { value: value, uncertainty: unc.total, tolerance: ctx.tolerance, status: status,
+      reference: ctx.reference, referenceDependent: !!it.referenceDependent, reasons: reasons,
+      recommendation: action, components: unc };
+  }
 
   function planeNormal(cam, s) { return norm(cross(ray(cam, s.x1, s.y1), ray(cam, s.x2, s.y2))); }
 
@@ -1090,7 +1191,7 @@
     var acc = 0, yaw = ests[0].yaw;
     for (var i = 0; i < ests.length; i++) { acc += ests[i].wt; if (acc >= tw / 2) { yaw = ests[i].yaw; break; } }
     var sig = 1 / Math.sqrt(tw);
-    if (Math.abs(yaw) < Math.max(1, 2 * sig)) return { square: true, count: ests.length }; // facing the wall squarely
+    if (Math.abs(yaw) < Math.max(1, 2 * sig)) return { square: true, count: ests.length, sigma: Math.hypot(sig, yaw) }; // facing the wall squarely
     var c = Math.cos(yaw * DEG), s = Math.sin(yaw * DEG);
     // rotate frame.w around g by yaw (Rodrigues)
     var g = frame.g, w0 = frame.w, k = cross(g, w0);
@@ -1123,31 +1224,33 @@
       var yv = (lo + hi) / 2; while (yv > 45) yv -= 90; while (yv <= -45) yv += 90;
       ests.push({ yaw: yv, wt: s.length * Math.abs(slope), y: mid, len: s.length, slope: Math.abs(slope), item: it });
     });
-    if (!ests.length) return null;
-    var mkWall = function (yaw, count, single) {
-      if (Math.abs(yaw) < 1.5) return { square: true, count: count };
-      var c = Math.cos(yaw * DEG), sn = Math.sin(yaw * DEG), k = cross(frame.g, frame.w);
-      var w = norm([frame.w[0] * c + k[0] * sn, frame.w[1] * c + k[1] * sn, frame.w[2] * c + k[2] * sn]);
-      return { w: w, yaw: yaw, count: count, fromLines: true, single: single || null };
-    };
-    // A single long ceiling or floor line far from eye level pins the wall angle well
-    // (rooms are built level to a fraction of a degree), so it may stand alone.
-    var single = function () {
-      var ok = ests.filter(function (e) { return e.len >= 0.5 * cam.w && e.slope >= 0.2; });
-      if (!ok.length) return null;
-      // the highest such line is usually the ceiling, the most reliably level edge in a room
-      ok.sort(function (a, b) { return a.y - b.y; });
-      return mkWall(ok[0].yaw, 1, ok[0].item);
-    };
-    if (ests.length < 2) return single();
+    return fitLineWall(ests, cam, frame);
+  }
+
+  function fitLineWall(ests, cam, frame) {
+    if (ests.length < 2) return null;
     ests.sort(function (a, b) { return a.yaw - b.yaw; });
     var tw = 0; ests.forEach(function (e) { tw += e.wt; });
     var acc = 0, yaw = ests[0].yaw;
     for (var i = 0; i < ests.length; i++) { acc += ests[i].wt; if (acc >= tw / 2) { yaw = ests[i].yaw; break; } }
+    // Only use independent groups that agree with each other, including at zero yaw.
     var agree = ests.filter(function (e) { return Math.abs(e.yaw - yaw) < 2; });
-    var ys = agree.map(function (e) { return e.y; });
-    if (agree.length < 2 || Math.max.apply(null, ys) - Math.min.apply(null, ys) < 0.15 * cam.h) return single();
-    return mkWall(yaw, agree.length);
+    var supporters = agree.filter(function (e) {
+      return agree.some(function (other) {
+        return Math.abs(e.y - other.y) >= 0.15 * cam.h && Math.abs(e.yaw - other.yaw) < 2;
+      });
+    });
+    if (!supporters.some(function (e) { return e.yaw === yaw; })) return null;
+    var c = Math.cos(yaw * DEG), sn = Math.sin(yaw * DEG), k = cross(frame.g, frame.w);
+    var w = norm([frame.w[0] * c + k[0] * sn, frame.w[1] * c + k[1] * sn, frame.w[2] * c + k[2] * sn]);
+    var ids = [], variance = 0;
+    supporters.forEach(function (e) {
+      ids.push.apply(ids, e.item.hsegs);
+      var fit = Math.max(0.03, e.item.sigma) / e.slope;
+      variance += fit * fit + Math.pow(e.yaw - yaw, 2);
+    });
+    return { w: w, yaw: yaw, sigma: Math.sqrt(variance / supporters.length),
+      count: supporters.length, fromLines: true, ids: ids, candidates: ests, square: Math.abs(yaw) < 1.5 };
   }
 
   // Calibration against a door frame: compare the sensor's idea of "down" with the long
@@ -1217,18 +1320,17 @@
       var after = longScore(trial);
       if (before !== null && after > before * 1.2 + 1) wall = estimateWallFromLines(items, segs, cam, frame);
     }
+    var lineWall = wall && wall.fromLines ? wall : null;
     var wallKnown = !!wall;
+    var references = { gravity: refIds, wall: wall && wall.ids || [], room: ref && ref.roomIds || [] };
+    var yawSigma = wall ? Math.max(wall.sigma, Math.abs(wall.yaw || 0) > 30 ? 3 : 1.5) : 8;
     if (wall && wall.square) wall = null;
     if (!wall) items = buildItems(segs, cam, frame, true);
     if (wall) {
       frame = wallFrame(g, wall.w);
       items = buildItems(segs, cam, frame, true);
-      if (wall.single) {
-        var refSeg = wall.single.hsegs[0];
-        items.forEach(function (it) { if (it.hsegs.indexOf(refSeg) >= 0) it.isWallReference = true; });
-      }
       note = (note ? note + '. ' : '') + 'Wall is ' + Math.abs(wall.yaw).toFixed(1) + '° off square to the camera, corrected using ' +
-        (wall.single ? 'the long ceiling or floor line, assumed level' : wall.fromLines ? wall.count + ' long horizontal lines (ceiling, floor, shelves)' : wall.count + (wall.count === 1 ? ' frame' : ' frames'));
+        (wall.fromLines ? wall.count + ' long horizontal lines (ceiling, floor, shelves)' : wall.count + (wall.count === 1 ? ' frame' : ' frames'));
     }
     // Rooms have walls at right angles. Lines that are wildly off on the main wall but close
     // to level on the perpendicular wall are on that side wall: measure them there.
@@ -1258,22 +1360,41 @@
       items.sort(function (a, b) { return order[a.type] - order[b.type] || b.weight - a.weight; });
     }
 
-    // How much each horizontal reading would change per degree of unknown wall angle.
-    // Lines far above/below eye level are sensitive; the UI uses this to flag readings that
-    // perspective alone could explain when the wall angle could not be measured.
+    var result = { segments: segs, items: items, camera: cam, frame: frame, sideFrame: side,
+      reference: used, references: references, wallKnown: wallKnown, yawSigma: yawSigma };
     items.forEach(function (it) {
-      it.yawSens = it.hsegs.length && it.wall !== 'side' ? yawSensitivity(cam, frame, segs[it.hsegs[0]]) : 0;
+      it.key = it.type + ':' + it.hsegs.concat(it.vsegs).sort(function (a,b) { return a-b; }).join(',');
+      it.value = it.type === 'vertical' ? it.lean : (it.combined == null ? it.tilt : it.combined);
+      var plane = it.wall === 'side' ? side : frame;
+      it.yawSens = it.hsegs.length ? yawSensitivity(cam, plane, segs[it.hsegs[0]]) : 0;
+      markReferences(it, it.hsegs.concat(it.vsegs, it.inner), references);
+      // A reference edge is checkable only if other groups can independently
+      // determine the wall without any of its segments.
+      if (lineWall && it.isWallReference && it.type === 'edge' && !it.isReference) {
+        var others = lineWall.candidates.filter(function (e) {
+          return !e.item.hsegs.some(function (id) { return it.hsegs.indexOf(id) >= 0; });
+        });
+        var independent = fitLineWall(others, cam, wallFrame(g));
+        if (!independent) return;
+        var main = wallFrame(g, independent.square ? null : independent.w);
+        var ownFrame = it.wall === 'side' ? wallFrame(g, cross(g, main.w)) : main;
+        var edges = it.hsegs.map(function (id) { return segs[id]; });
+        var reading = remeasure({type:'edge',hsegs:edges,vsegs:[]}, cam, ownFrame);
+        it.measurementFrame = ownFrame;
+        it.yawSigma = Math.max(independent.sigma, Math.abs(independent.yaw) > 30 ? 3 : 1.5);
+        it.tilt = it.value = reading.value;
+        it.yawSens = reading.yawSens;
+        it.isWallReference = it.referenceDependent = false;
+      }
     });
-    var refSet = {}; refIds.forEach(function (id) { refSet[id] = true; });
-    items.forEach(function (it) { it.isReference = it.type === 'vertical' && it.vsegs.some(function (id) { return refSet[id]; }); });
     // Rooms are built level to a fraction of a degree. If the long edges (ceiling line,
     // skirting, furniture) all lean the same way by about the same amount, the reference is
     // probably off (typically an uncalibrated phone sensor), not the whole room.
     var longs = [];
     items.forEach(function (it) {
-      if (it.type !== 'edge' || it.wall === 'side') return;
+      if (it.type !== 'edge' || it.wall === 'side' || it.referenceDependent || it.measurementFrame) return;
       var sg = segs[it.hsegs[0]];
-      if (sg.length >= 0.3 * cam.w && Math.abs(it.tilt) < 3) longs.push({ t: it.tilt, w: sg.length });
+      if (sg.length >= 0.3 * cam.w && Math.abs(it.tilt) < 3) longs.push({ t: it.tilt, w: sg.length, y: (sg.y1 + sg.y2) / 2, x1: sg.x1, x2: sg.x2, ids: it.hsegs });
     });
     var bias = null;
     if (longs.length >= 3) {
@@ -1281,14 +1402,30 @@
       var tw2 = 0; longs.forEach(function (l) { tw2 += l.w; });
       var acc2 = 0, med = longs[0].t;
       for (var li = 0; li < longs.length; li++) { acc2 += longs[li].w; if (acc2 >= tw2 / 2) { med = longs[li].t; break; } }
-      var agreeing = longs.filter(function (l) { return Math.abs(l.t - med) < 0.4; }).length;
-      if (Math.abs(med) >= 0.4 && agreeing >= 3 && agreeing >= 0.6 * longs.length) bias = med;
+      var agreeing = longs.filter(function (l) { return Math.abs(l.t - med) < 0.4; });
+      var separated = [];
+      agreeing.sort(function (a,b) { return a.y - b.y; }).forEach(function (l) {
+        // Repeated shelves ending at the same two posts can all belong to
+        // one tilted unit. Treat that footprint as a single vote.
+        var duplicate = separated.some(function (other) {
+          return Math.abs(l.x1 - other.x1) < cam.w * 0.04 && Math.abs(l.x2 - other.x2) < cam.w * 0.04;
+        });
+        if (!duplicate && (!separated.length || l.y - separated[separated.length - 1].y >= cam.h * 0.15)) separated.push(l);
+      });
+      if (Math.abs(med) >= 0.4 && separated.length >= 3 && agreeing.length >= 0.6 * longs.length) {
+        separated.sort(function (a,b) { return a.t - b.t; });
+        bias = separated[Math.floor(separated.length / 2)].t;
+        result.roomIds = [];
+        agreeing.forEach(function (l) { result.roomIds.push.apply(result.roomIds, l.ids); });
+      }
     }
     var rp = rollPitch(frame.g);
-    return { segments: segs, items: items, camera: cam, frame: frame, reference: used, note: note, roll: rp.roll, pitch: rp.pitch, wallYaw: wall ? wall.yaw : 0, wallKnown: wallKnown, roomBias: bias };
+    return Object.assign(result, { note: note, roll: rp.roll, pitch: rp.pitch,
+      wallYaw: wall ? wall.yaw : 0, roomBias: bias });
   }
 
   return {
+    resolveSelection: resolveSelection, verdict: verdict, evaluate: evaluate,
     rgbaToGray: rgbaToGray, detectSegments: detectSegments, detectSegmentsGray: detectSegmentsGray,
     analyze: analyze, segmentTilt: segmentTilt, wallFrame: wallFrame, makeCamera: makeCamera,
     gravityFromOrientation: gravityFromOrientation, deviceGravity: deviceGravity, deviceToCamera: deviceToCamera, gravityFromVerticals: gravityFromVerticals,

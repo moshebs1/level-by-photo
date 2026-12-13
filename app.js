@@ -88,12 +88,12 @@
     while (sensor.readings.length && now - sensor.readings[0].t > 4000) sensor.readings.shift();
     if (sensor.onReading) sensor.onReading();
   }
-  function startSensor() {
+  function startSensor(session) {
     if (sensor.listening) return Promise.resolve(true);
     var DOE = window.DeviceOrientationEvent;
     var p = (DOE && typeof DOE.requestPermission === 'function') ? DOE.requestPermission() : Promise.resolve('granted');
     return p.then(function (st) {
-      if (st !== 'granted') return false;
+      if (session !== cam.session || st !== 'granted') return false;
       window.addEventListener('deviceorientation', onOrientation);
       sensor.listening = true;
       return true;
@@ -121,7 +121,7 @@
   function gravityNow(ms) { var now = performance.now(); return gravityBetween(now - ms, now); }
 
   // ------------------------------------------------------------ camera
-  var cam = { stream: null, mode: 'shoot', from: 'home', busy: false, lineY: 0.5 };
+  var cam = { session: 0, stream: null, mode: 'shoot', from: 'home', busy: false, lineY: 0.5 };
   function setCamMode(mode) {
     cam.mode = mode;
     $('btnCamSkip').classList.toggle('hidden', !(mode === 'calib' && cam.from === 'home'));
@@ -130,11 +130,14 @@
     updateHud();
   }
   function openCamera(mode, from) {
-    startSensor(); // must be called from the tap for iOS permission
+    closeCamera();
+    var session = cam.session;
+    startSensor(session); // must be called from the tap for iOS permission
     cam.from = from || 'home';
     show('camera');
     setCamMode(mode);
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      closeCamera();
       alertish('This device does not allow camera access here. Use Choose photo instead.');
       show(cam.from); return;
     }
@@ -142,21 +145,44 @@
       audio: false,
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } }
     }).then(function (s) {
+      if (session !== cam.session) {
+        s.getTracks().forEach(function (track) { track.stop(); });
+        return;
+      }
       cam.stream = s; $('video').srcObject = s;
       sensor.onReading = updateHud;
       // nothing to calibrate on a device without a tilt sensor
       setTimeout(function () { if (cam.stream === s && cam.mode === 'calib' && cam.from === 'home' && !sensor.available) setCamMode('shoot'); }, 1500);
     }).catch(function (err) {
+      if (session !== cam.session) return;
+      closeCamera();
       alertish('Camera not available (' + (err && err.name || err) + '). Use Choose photo instead.');
       show(cam.from);
     });
   }
   function closeCamera() {
+    cam.session++;
+    window.removeEventListener('deviceorientation', onOrientation);
+    sensor.listening = sensor.available = false;
+    sensor.readings = [];
     sensor.onReading = null;
+    $('video').srcObject = null;
+    $('levelLine').classList.remove('ok');
+    $('levelLine').style.transform = '';
+    $('btnCamSkip').disabled = false;
     if (cam.stream) cam.stream.getTracks().forEach(function (t) { t.stop(); });
     cam.stream = null; cam.busy = false;
     $('btnShutter').classList.remove('wait');
   }
+  function leaveCamera() {
+    if (!$('camera').classList.contains('active')) return;
+    closeCamera();
+    show(cam.from);
+  }
+  window.addEventListener('pagehide', leaveCamera);
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) leaveCamera();
+  });
   function updateHud() {
     var line = $('levelLine'), hint = $('camHint');
     line.style.top = (cam.lineY * 100).toFixed(1) + '%';
@@ -173,20 +199,21 @@
     $('rollReadout').classList.toggle('ok', okRoll);
     $('pitchReadout').textContent = (rp.pitch >= 0 ? 'Aim up ' : 'Aim down ') + Math.abs(rp.pitch).toFixed(0) + '°';
     $('pitchReadout').classList.toggle('ok', okPitch);
-    // The line stays truly level while the phone turns: drag it onto a shelf or frame edge.
+    // Rotate the guide using the current sensor estimate.
     line.style.transform = 'rotate(' + roll.toFixed(2) + 'deg)';
     line.classList.add('ok');
     if (cam.mode === 'calib') hint.textContent = 'One-time setup: stand in front of a door, fit both sides of the frame on screen from top to bottom, and take the photo';
     else hint.textContent = Math.abs(rp.pitch) > 15 ? 'Aimed steeply ' + (rp.pitch > 0 ? 'up' : 'down') + '. Readings are more precise aiming straight at the wall.'
-      : 'The green line is true level. Drag it onto an edge to compare, or take the photo.';
+      : 'The green line estimates level. Drag it onto an edge to compare, or take the photo.';
   }
   // Wait until the phone stops moving (or give up after 1.5 s) so the sensor reading and
   // the picture belong to the same moment.
-  function waitSteady() {
+  function waitSteady(session) {
     return new Promise(function (res) {
       if (!sensor.available) return res(true);
       var t0 = performance.now();
       (function poll() {
+        if (session !== cam.session) return res(false);
         var g = gravityNow(300), now = performance.now();
         if (g && g.n >= 3 && g.spread < 0.15) return res(true);
         if (now - t0 > 1500) return res(false);
@@ -204,7 +231,8 @@
   }
   // A full-resolution still from the camera when the browser offers it, otherwise the
   // preview frame. Resolves { source, blob?, focal35, focalSource, t0, t1 }.
-  function takeStill() {
+  function takeStill(session) {
+    if (session !== cam.session) return null;
     var v = $('video'), t0 = performance.now();
     var fallback = function () {
       var c = videoFrame();
@@ -216,11 +244,14 @@
     var frameNow = fallback(); // taken at once, in case the still fails or comes out turned
     var timeout = new Promise(function (res) { setTimeout(function () { res(null); }, 4000); });
     var still = new ImageCapture(track).takePhoto().then(function (blob) {
+      if (session !== cam.session) return null;
       var t1 = performance.now();
       return Promise.all([createImageBitmap(blob, { imageOrientation: 'from-image' }), blob.arrayBuffer()]).then(function (a) {
         var bmp = a[0];
         var samePose = (bmp.height > bmp.width) === (v.videoHeight > v.videoWidth);
-        if (!samePose || bmp.width * bmp.height <= v.videoWidth * v.videoHeight) return null;
+        if (session !== cam.session || !samePose || bmp.width * bmp.height <= v.videoWidth * v.videoHeight) {
+          bmp.close(); return null;
+        }
         var f = readFocal35(a[1]);
         return { source: bmp, blob: /jpeg/.test(blob.type) ? blob : null, focal35: f || settings.focal, focalSource: f ? 'photo' : 'guess', t0: t0, t1: t1 };
       });
@@ -232,21 +263,30 @@
     cam.busy = true;
     $('btnShutter').classList.add('wait');
     $('camHint').textContent = 'Hold still…';
-    var mode = cam.mode;
-    waitSteady().then(takeStill).then(function (shot) {
+    var mode = cam.mode, session = cam.session;
+    $('btnCamSkip').disabled = true;
+    waitSteady(session).then(function () { return takeStill(session); }).then(function (shot) {
+      if (session !== cam.session) return;
       $('btnShutter').classList.remove('wait');
-      if (!shot) { cam.busy = false; return; }
+      if (!shot) throw new Error('Camera is still starting. Try again.');
       var gr = gravityBetween(shot.t0, shot.t1), v = $('video');
       var portraitScreen = window.innerHeight > window.innerWidth, portraitFrame = v.videoHeight > v.videoWidth;
       shot.sensorNote = '';
       if (gr && portraitScreen !== portraitFrame) { gr = null; shot.sensorNote = 'The camera picture was turned relative to the screen, so the tilt sensor was not used.'; }
       shot.gravity = gr ? gr.g : null;
       shot.moved = gr ? gr.spread : 0;
-      if (mode === 'calib') return runCalibration(shot);
+      if (mode === 'calib') return runCalibration(shot, session);
       closeCamera();
       startAnalysis(shot.source, { gravity: shot.gravity, focal35: shot.focal35, focalSource: shot.focalSource, sensorNote: shot.sensorNote,
         moved: shot.moved, original: shot.source, blob: shot.blob || null, sensorOffset: settings.rollOffset });
       if (settings.autoSave) savePhoto();
+    }).catch(function (err) {
+      if (session !== cam.session) return;
+      cam.busy = false;
+      $('btnShutter').classList.remove('wait');
+      $('btnCamSkip').disabled = false;
+      alertish('Capture failed. ' + err.message);
+      updateHud();
     });
   }
 
@@ -258,7 +298,8 @@
     $('btnCalDone').dataset.ok = ok ? '1' : '';
     $('calDialog').classList.remove('hidden');
   }
-  function runCalibration(shot) {
+  function runCalibration(shot, session) {
+    if (session == null) session = cam.session;
     if (!shot.gravity) return calDialog(shot.sensorNote || 'No tilt sensor reading on this device, so there is nothing to calibrate.', false);
     if (shot.moved > 0.3) return calDialog('The phone moved while the photo was taken. Try again and hold still.', false);
     var src = shot.source, sw = src.width, sh = src.height, s = Math.min(1, 2400 / Math.max(sw, sh));
@@ -267,6 +308,7 @@
     var ctx = c.getContext('2d'); ctx.drawImage(src, 0, 0, c.width, c.height);
     $('camHint').textContent = 'Reading the door frame…';
     return engine.detect(ctx.getImageData(0, 0, c.width, c.height), false).then(function (det) {
+      if (session !== cam.session) return;
       var r = CV.calibrateRoll(det, shot.gravity, shot.focal35);
       if (r.ok) {
         settings.rollOffset = r.offset; store.set('rollOffset', r.offset);
@@ -277,11 +319,11 @@
         'implausible': 'The door frame and the sensor differ by more than 4°, which is more than a sensor error. Hold the phone upright facing the door and try again.'
       }[r.reason], false);
       renderCal();
-    }).catch(function (e) { calDialog('Could not read that photo (' + e.message + ').', false); });
+    }).catch(function (e) { if (session === cam.session) calDialog('Could not read that photo (' + e.message + ').', false); });
   }
   function calFinish() {
     if (!$('btnCalDone').dataset.ok && cam.from === 'home') { settings.calSkipped = true; store.set('calSkipped', true); }
-    cam.busy = false;
+    cam.busy = false; $('btnCamSkip').disabled = false;
     if (cam.from === 'settings') { closeCamera(); show('settings'); }
     else setCamMode('shoot');
   }
@@ -300,8 +342,9 @@
       var f35 = tag && tag.f35 || readFocal35(buf);
       var make = window.createImageBitmap ? createImageBitmap(file, { imageOrientation: 'from-image' }).catch(function () { return loadImg(file); }) : loadImg(file);
       return make.then(function (bmp) {
-        startAnalysis(bmp, { gravity: tag ? tag.g : null, focal35: f35 || settings.focal, focalSource: f35 ? 'photo' : 'guess', original: bmp,
-          blob: /jpeg/.test(file.type) ? file : null, sensorOffset: tag && tag.ro != null ? tag.ro : settings.rollOffset });
+        startAnalysis(bmp, { gravity: tag ? tag.g : null, focal35: f35 || settings.focal,
+          focalSource: tag ? tag.focalSource : (f35 ? 'photo' : 'guess'), moved: tag ? tag.moved : 0, original: bmp,
+          blob: /jpeg/.test(file.type) ? file : null, sensorOffset: tag ? tag.ro : null });
       });
     }).catch(function (e) { alertish('Could not open that photo: ' + e.message); });
   }
@@ -315,7 +358,23 @@
   // ------------------------------------------------------------ saving
   // Photos saved by the app carry the capture's gravity vector, focal length and sensor
   // correction in a JPEG comment (COM) segment, so re-opening them reproduces the reading.
-  var TAG = 'LevelByPhoto v1 ';
+  var TAG = 'LevelByPhoto v2 ', LEGACY_TAG = 'LevelByPhoto v1 ';
+  function parseMetadata(txt) {
+    var legacy = txt.indexOf(LEGACY_TAG) === 0;
+    var o = JSON.parse(txt.slice(TAG.length));
+    if (!o || !Number.isFinite(o.f35) || o.f35 <= 5 || o.f35 >= 400) return null;
+    if (o.g !== null && (!Array.isArray(o.g) || o.g.length !== 3 || !o.g.every(Number.isFinite) ||
+        Math.abs(Math.hypot(o.g[0], o.g[1], o.g[2]) - 1) > 0.01)) return null;
+    if (o.ro != null && (!Number.isFinite(o.ro) || Math.abs(o.ro) > 4)) return null;
+    if (legacy) {
+      // v1 used 0 for both missing and genuine zero calibration.
+      return {g:o.g, f35:o.f35, ro:o.g && o.ro || null, moved:0, focalSource:'guess'};
+    }
+    if (typeof o.calibrated !== 'boolean' || (o.calibrated ? (!o.g || o.ro == null) : o.ro !== null) ||
+        !Number.isFinite(o.moved) || o.moved < 0 || o.moved > 180 ||
+        (o.focalSource !== 'photo' && o.focalSource !== 'guess')) return null;
+    return {g:o.g, f35:o.f35, ro:o.ro, moved:o.moved, focalSource:o.focalSource};
+  }
   function readLevelTag(buf) {
     try {
       var d = new DataView(buf), off = 2;
@@ -324,10 +383,7 @@
         var marker = d.getUint16(off), len = d.getUint16(off + 2);
         if (marker === 0xFFFE) {
           var txt = new TextDecoder().decode(new Uint8Array(buf, off + 4, len - 2));
-          if (txt.indexOf(TAG) === 0) {
-            var o = JSON.parse(txt.slice(TAG.length));
-            return { g: o.g || null, f35: o.f35 || null, ro: typeof o.ro === 'number' ? o.ro : null };
-          }
+          if (txt.indexOf(TAG) === 0 || txt.indexOf(LEGACY_TAG) === 0) return parseMetadata(txt);
         }
         if (marker === 0xFFDA || (marker & 0xFF00) !== 0xFF00) break;
         off += 2 + len;
@@ -380,8 +436,15 @@
   }
   function savePhoto() {
     if (!state) return;
-    var info = { g: state.gravity, f35: state.focal35, ro: state.sensorOffset || 0 }, name = 'level_' + stamp() + '.jpg';
-    var put = function (blob) { addLevelTag(blob, info).then(function (b) { deliver(b, name); }); };
+    var calibrated = !!state.gravity && state.calibrated;
+    var info = { g: state.gravity, f35: state.focal35, focalSource: state.focalSource,
+      calibrated: calibrated, ro: calibrated ? state.sensorOffset : null, moved: state.moved };
+    var name = 'level_' + stamp() + '.jpg';
+    var put = function (blob) {
+      if (!blob) return alertish('Could not encode this photo.');
+      addLevelTag(blob, info).then(function (b) { deliver(b, name); })
+        .catch(function () { alertish('Could not save this photo.'); });
+    };
     if (state.blob) put(state.blob); // the camera's own JPEG, untouched
     else canvasOf(state.original || state.canvas).toBlob(put, 'image/jpeg', 0.95);
   }
@@ -396,7 +459,8 @@
       .concat(state.scan ? shownScan().map(function (it) { return [String(it._label), it]; }) : []);
     var lines = rows.map(function (r) {
       var m = measure(r[1]);
-      return { t: r[0] + '  ' + fmtDeg(m.v) + ' ±' + m.u.toFixed(1) + '°' + (m.st === 'cant' ? ' (too close to call)' : m.st === 'unsure' ? ' (unsure)' : ''), c: COLORS[m.st] };
+      return { t: r[0] + '  ' + statusLabel(r[1], m) + '  ' + fmtDeg(m.value) + ' ±' +
+        m.uncertainty.toFixed(1) + '°', c: COLORS[m.status] };
     });
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     var fs = 14 * unit, pad = 8 * unit;
@@ -463,13 +527,15 @@
       sensorOffset: meta.sensorOffset == null ? 0 : meta.sensorOffset, calibrated: meta.sensorOffset != null,
       original: meta.original || null, blob: meta.blob || null,
       result: null, selections: [], active: -1, scan: false, scanSel: -1, manual: null,
-      showAll: false, showHidden: false, limit: 8, rollFix: 0, ref: meta.gravity ? 'sensor' : 'auto', widths: {}
+      nextKey: 0, roomIds: [], showAll: false, showHidden: false, limit: 8, rollFix: 0, ref: meta.gravity ? 'sensor' : 'auto', widths: {}
     };
     $('refSelect').querySelector('option[value=sensor]').disabled = !meta.gravity;
     $('refSelect').value = state.ref;
     $('btnMeasure').classList.remove('on'); $('btnScan').classList.remove('on');
     $('chkAllLines').checked = false;
     $('manualReadout').classList.add('hidden');
+    $('reading').classList.add('hidden');
+    focusReading();
     $('selList').innerHTML = ''; $('itemList').innerHTML = ''; $('summary').textContent = ''; $('refNote').textContent = '';
     $('scanBlock').classList.add('hidden'); $('biasBox').classList.add('hidden'); $('tapHint').classList.add('hidden');
     toastMsg = '';
@@ -500,6 +566,7 @@
   function currentRef() {
     var useSensor = state.ref === 'sensor' && state.gravity;
     var ref = useSensor ? { mode: 'sensor', gravity: state.gravity } : { mode: state.ref === 'sensor' ? 'auto' : state.ref };
+    ref.roomIds = state.roomIds || [];
     ref.roomFix = state.rollFix || 0;
     ref.rollFix = (useSensor ? state.sensorOffset || 0 : 0) + ref.roomFix;
     return ref;
@@ -509,9 +576,8 @@
     var r = state.result = CV.analyze(state.det, currentRef(), state.focal35);
     r.items.forEach(function (it) {
       it.segs = it.hsegs.concat(it.vsegs).map(function (id) { return r.segments[id]; });
-      it.value = it.type === 'vertical' ? it.lean : (it.combined != null ? it.combined : it.tilt);
     });
-    state.selections.forEach(function (e) { e.sel = CV.remeasure(e.sel, r.camera, r.frame); });
+    state.selections.forEach(function (e) { e.sel = CV.resolveSelection(e.sel, r); });
     state.scanSel = -1;
     renderPanel();
     draw();
@@ -519,64 +585,56 @@
 
   // ------------------------------------------------------------ verdicts
   function fmtDeg(v) { return Math.abs(v) < 0.005 ? '0.00°' : (v > 0 ? '+' : '−') + Math.abs(v).toFixed(2) + '°'; }
-  var COLORS = { ok: '#2ecc71', cant: '#f5b041', bad: '#ff5a4f', unsure: '#8fa1b3' };
-  function refCtx() {
-    var r = state.result, s;
-    if (state.rollFix) s = REF_SIGMA.room;
-    else if (r.reference === 'sensor') s = Math.hypot(state.calibrated ? REF_SIGMA.sensorCal : REF_SIGMA.sensorRaw, state.moved || 0);
-    else s = REF_SIGMA[r.reference];
-    return { refSigma: s, yawSigma: !r.wallKnown ? 8 : Math.abs(r.wallYaw) > 30 ? 3 : 1.5 };
-  }
-  // Reading, its uncertainty (one sigma) and the verdict:
-  //   level       the reading and its uncertainty are both inside the tolerance
-  //   off         the reading is outside the tolerance by more than its uncertainty
-  //   can't tell  anything in between
+  var COLORS = { level: '#2ecc71', uncertain: '#f5b041', off: '#ff5a4f', reference: '#8fa1b3' };
+  var labels = { level: 'Level', uncertain: 'Uncertain', off: 'Off level', reference: 'Reference' };
   function measure(it) {
-    var unc = CV.uncertainty(it, refCtx()), v = it.value, a = Math.abs(v), t = settings.tol, u = unc.total;
-    var st = a <= t && u <= t ? 'ok' : a - u > t ? 'bad' : 'cant';
-    return { v: v, u: u, st: st, unc: unc };
+    var r = state.result, sigma = REF_SIGMA[r.reference];
+    if (r.reference === 'sensor') sigma = Math.hypot(state.calibrated ? REF_SIGMA.sensorCal : REF_SIGMA.sensorRaw, state.moved);
+    if (state.rollFix) sigma = Math.hypot(REF_SIGMA.room, state.moved);
+    return CV.evaluate(it, {refSigma: sigma, yawSigma: r.yawSigma, reference: r.reference, tolerance: settings.tol});
   }
-  // Scan results only: readings that perspective alone could explain are set aside.
-  function isUnsure(it) {
-    var a = Math.abs(it.value);
-    if (a <= settings.tol) return false;
-    if (a > 5) return true;
-    return it.type !== 'vertical' && it.yawSens > 0 && a <= it.yawSens * 12;
+  function statusLabel(it, m) {
+    if (it.type === 'vertical' && m.status === 'level') return 'Plumb';
+    if (it.type === 'vertical' && m.status === 'off') return 'Off plumb';
+    return labels[m.status];
   }
-  function scanStatus(it) { return isUnsure(it) ? 'unsure' : measure(it).st; }
   function plural(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
   function advice(it, m) {
-    var v = m.v, a = Math.abs(v).toFixed(1), vert = it.type === 'vertical';
-    if (m.st === 'ok') return (vert ? 'Plumb' : 'Level') + ' within ±' + settings.tol.toFixed(1) + '°.';
-    var dir = vert ? 'Top leans ' + (v > 0 ? 'right' : 'left') + ' by ' + a + '°.'
-      : (v > 0 ? 'Right' : 'Left') + ' side is ' + a + '° high. Lower the ' + (v > 0 ? 'right' : 'left') + ' side or raise the ' + (v > 0 ? 'left' : 'right') + '.';
-    if (m.st === 'bad') return dir + (Math.abs(v) > 5 ? ' That is a lot: if this is on a side wall or runs into the distance, it is perspective, not tilt.' : '');
-    var c = m.unc, top = Math.max(c.fit, c.ref, c.persp, c.dis), why;
-    if (top === c.ref) why = state.result.reference === 'image' ? 'the photo has no sensor reading or door frame to give true level. Take the photo in the app.'
-      : state.result.reference === 'sensor' && !state.calibrated ? 'the phone\'s tilt sensor is not calibrated yet. Calibrate it in Settings to narrow the range.'
-      : state.moved > 0.3 ? 'the phone moved while the photo was taken.' : 'this is at the limit of what the reference can show.';
-    else if (top === c.persp) why = 'this edge is far above or below eye level and the wall\'s angle to the camera is not known. Stand square to the wall, or get closer.';
-    else if (top === c.dis) why = 'its top and bottom disagree with its sides, so it may be partly hidden or not a rectangle.';
-    else why = 'the edge is short or soft in the photo. Get closer.';
-    var lo = Math.max(0, Math.abs(v) - m.u), hi = Math.abs(v) + m.u;
-    return 'Too close to call: somewhere between ' + lo.toFixed(1) + '° and ' + hi.toFixed(1) + '° off, because ' + why;
+    if (m.status === 'reference') return 'Used as a reference. Include another independent reference to check it.';
+    if (m.status === 'level') return 'Within your ±' + settings.tol.toFixed(1) + '° tolerance.';
+    if (m.status === 'off') {
+      if (it.type === 'vertical') return 'Top leans ' + (m.value > 0 ? 'right' : 'left') + '.';
+      return m.value > 0 ? '↓ Lower the right side or raise the left.' : '↓ Lower the left side or raise the right.';
+    }
+    switch (m.reasons[0]) {
+      case 'invalid': return 'No reliable angle. Try another edge.';
+      case 'persp': return 'Perspective may change this reading. Stand directly in front at the same height.';
+      case 'dis': return 'The sides disagree. Tap a clearer edge or check by hand.';
+      case 'fit': return 'Get closer or improve the lighting to sharpen the edge.';
+      default:
+        if (m.reference === 'image') return 'Include a door frame or take the photo in the app to establish level.';
+        if (state.moved > 0.3) return 'The phone moved. Hold still and retake the photo.';
+        if (m.reference === 'sensor' && !state.calibrated) return 'Calibrate with an upright door frame in Settings.';
+        return 'The estimated range overlaps your tolerance. Check again from closer up.';
+    }
   }
-
-  // ------------------------------------------------------------ scan list
+  function isHidden(it) { return it.type === 'vertical' || it.referenceDependent; }
   function scanItems() {
-    var r = state.result; if (!r) return [];
     var minW = Math.hypot(state.w, state.h) * 0.06;
-    var list = r.items.filter(function (it) { return (it.type === 'rect' || it.weight >= minW) && it.value != null; });
-    var rank = function (it) { return it.isReference || it.isWallReference ? 2 : isUnsure(it) ? 1 : 0; };
-    return list.map(function (it, i) { return [rank(it), i, it]; }).sort(function (a, b) { return a[0] - b[0] || a[1] - b[1]; }).map(function (x) { return x[2]; });
+    var rank = {off:0, uncertain:1, level:2, reference:3};
+    var refined = new Map();
+    state.selections.forEach(function (e) { if (e.sel.key) refined.set(e.sel.key, e.sel); });
+    return state.result.items.filter(function (it) {
+      return (it.type === 'rect' || it.weight >= minW) && it.value != null;
+    }).map(function (it) { return refined.get(it.key) || it; })
+      .map(function (it) { return { item: it, rank: rank[measure(it).status] }; })
+      .sort(function (a,b) { return a.rank - b.rank; })
+      .map(function (entry) { return entry.item; });
   }
-  // Uprights (curtains, door edges, furniture legs) and perspective lines are secondary:
-  // listed only on request, and not counted in the summary.
-  function isHidden(it) { return it.type === 'vertical' || isUnsure(it); }
-  function shownScan() {
-    var all = scanItems();
-    var sure = all.filter(function (it) { return !isHidden(it); }).slice(0, state.limit);
-    var out = state.showHidden ? sure.concat(all.filter(isHidden)) : sure;
+  function shownScan(items) {
+    var all = items || scanItems();
+    var out = all.filter(function (it) { return !isHidden(it); }).slice(0, state.limit);
+    if (state.showHidden) out = out.concat(all.filter(isHidden));
     out.forEach(function (it, i) { it._label = i + 1; });
     return out;
   }
@@ -586,31 +644,50 @@
     if (it.selected && it.type === 'rect' && it.sidesFound < 4) base += ' (one side hidden)';
     return it.wall === 'side' ? base + ' (side wall)' : base;
   }
-  function row(label, it, m, st, desc, isSel) {
+  function row(label, it, m, isSel) {
+    var st = m.status;
     var li = document.createElement('li');
+    li.dataset.status = st;
     if (isSel) li.className = 'sel';
     li.innerHTML =
       '<span class="badge b-' + st + '">' + label + '</span>' +
       '<span class="name"></span>' +
-      '<span class="deg c-' + st + '">' + fmtDeg(m.v) + '<span class="pm">±' + m.u.toFixed(1) + '°</span></span>' +
+      '<span class="deg c-' + st + '">' + fmtDeg(m.value) + '<span class="pm">±' + m.uncertainty.toFixed(1) + '°</span></span>' +
       '<span class="desc"></span>';
     li.querySelector('.name').textContent = typeName(it);
-    li.querySelector('.desc').textContent = desc;
+    li.querySelector('.desc').textContent = statusLabel(it, m) + ' · ' + advice(it, m);
     return li;
   }
   function widthHelper(li, key, v) {
     var fix = document.createElement('span');
     fix.className = 'fix';
-    fix.innerHTML = 'Width <input type="number" inputmode="decimal" placeholder="cm"> cm <span class="mm"></span>';
+    fix.innerHTML = 'Width <input aria-label="Object width in centimeters" min="0" step="any" type="number" inputmode="decimal" placeholder="cm"> cm <span class="mm"></span>';
     var inp = fix.querySelector('input'), out = fix.querySelector('.mm');
     inp.value = state.widths[key] || '';
     var upd = function () {
       var cm = parseFloat(inp.value); state.widths[key] = inp.value;
-      out.textContent = cm > 0 ? 'move one end ' + (cm * 10 * Math.tan(Math.abs(v) * DEG)).toFixed(1) + ' mm' : '';
+      out.textContent = Number.isFinite(cm) && cm > 0 ? 'Lower ' + (v > 0 ? 'right' : 'left') + ' ≈ ' + (cm * 10 * Math.tan(Math.abs(v) * DEG)).toFixed(1) + ' mm' : '';
     };
     inp.addEventListener('input', upd); inp.addEventListener('click', function (e) { e.stopPropagation(); });
     upd();
     li.appendChild(fix);
+  }
+  function showReading(it, key, label) {
+    var card = $('reading'), m = measure(it);
+    card.classList.remove('hidden');
+    card.dataset.status = m.status;
+    $('readingTitle').textContent = label + ' · ' + typeName(it);
+    $('readingAngle').className = 'c-' + m.status;
+    $('readingAngle').textContent = (Number.isFinite(m.value) ? Math.abs(m.value).toFixed(1) + '° ' : '') + statusLabel(it,m);
+    $('readingAdvice').textContent = advice(it,m);
+    $('readingRange').textContent = 'Estimated uncertainty ±' + m.uncertainty.toFixed(1) + '°';
+    $('readingDetail').textContent = 'Signed angle ' + fmtDeg(m.value) + ' · tolerance ±' + m.tolerance.toFixed(1) + '°';
+    $('adjust').replaceChildren();
+    if (m.recommendation) widthHelper($('adjust'), key, m.value);
+  }
+  function focusReading() {
+    document.querySelector('#results .panel').scrollTop = 0;
+    $('readingDetails').open = false;
   }
   function chip(text, fn) {
     var b = document.createElement('button'); b.className = 'chip'; b.textContent = text;
@@ -638,7 +715,7 @@
   function renderPanel() {
     var r = state.result; if (!r) return;
     renderNotes();
-    // room-wide lean: probably the sensor, not the room
+    // Optional correction relative to separated room features.
     var bb = $('biasBox');
     $('btnBiasKeep').classList.add('hidden');
     if (state.rollFix) {
@@ -647,19 +724,20 @@
       $('btnBiasKeep').classList.toggle('hidden', r.reference !== 'sensor');
       bb.classList.remove('hidden');
     } else if (r.roomBias != null) {
-      $('biasText').textContent = 'The ceiling, floor and furniture lines all lean about ' + Math.abs(r.roomBias).toFixed(1) + '° the same way. ' +
-        (r.reference === 'sensor' ? 'Your phone\'s tilt sensor is probably off by that much.' : 'The reference is probably off by that much.');
+      $('biasText').textContent = 'Several long lines lean about ' + Math.abs(r.roomBias).toFixed(1) +
+        '° the same way. Only correct for this if you know these features are level.';
       $('btnBias').textContent = 'Correct using the room';
       bb.classList.remove('hidden');
     } else bb.classList.add('hidden');
 
+    $('reading').classList.add('hidden');
     // what the user tapped
     var sl = $('selList'); sl.innerHTML = '';
     state.selections.forEach(function (e, idx) {
       var it = e.sel, m = measure(it), on = state.active === idx;
-      var li = row(letter(idx), it, m, m.st, advice(it, m), on);
+      var li = row(letter(idx), it, m, on);
       if (on) {
-        if (m.st === 'bad' && it.type !== 'vertical') widthHelper(li, 's' + idx, m.v);
+        if (!state.manual) showReading(it, it.key || e.key, letter(idx));
         var acts = document.createElement('span'); acts.className = 'acts';
         if (it.type === 'rect') acts.appendChild(chip('Pick a bigger box', function () { doTap(e.tap[0], e.tap[1], it.box, idx); }));
         acts.appendChild(chip('Remove', function () {
@@ -668,38 +746,37 @@
         }));
         li.appendChild(acts);
       }
-      li.addEventListener('click', function () { state.active = on ? -1 : idx; state.scanSel = -1; renderPanel(); draw(); });
+      li.addEventListener('click', function () { state.active = on ? -1 : idx; state.scanSel = -1; renderPanel(); if (!on) focusReading(); draw(); });
       sl.appendChild(li);
     });
 
     // automatic scan, on request
     $('scanBlock').classList.toggle('hidden', !state.scan);
     if (state.scan) {
-      var all = scanItems(), shown = shownScan(), list = $('itemList');
-      var sure = all.filter(function (it) { return !isHidden(it); });
-      var stats = sure.map(function (it) { return measure(it).st; });
-      var nOk = stats.filter(function (s) { return s === 'ok'; }).length, nCant = stats.filter(function (s) { return s === 'cant'; }).length;
-      $('summary').textContent = sure.length
-        ? nOk + ' of ' + sure.length + ' level (within ±' + settings.tol.toFixed(1) + '°)' + (nCant ? ', ' + nCant + ' too close to call' : '')
-        : 'No frames or shelves found automatically. Tap one in the photo, or use Measure a line.';
-      list.innerHTML = '';
+      var all = scanItems(), shown = shownScan(all), list = $('itemList');
+      list.replaceChildren();
+      var primary = all.filter(function (it) { return !isHidden(it); });
+      var counts = {off:0, uncertain:0, level:0};
+      primary.forEach(function (it) { counts[measure(it).status]++; });
+      $('summary').textContent = primary.length
+        ? plural(primary.length, 'object') + ' detected\n' + counts.off + ' off level · ' +
+          counts.uncertain + ' uncertain · ' + counts.level + ' level'
+        : 'No independently measurable frames or shelves. Try another view.';
+      $('secondaryList').replaceChildren();
       shown.forEach(function (it, idx) {
-        var m = measure(it), st = scanStatus(it), on = state.scanSel === idx, desc;
-        if (it.isReference) desc = 'Used to find true vertical, so it reads plumb by definition.';
-        else if (it.isWallReference) desc = 'Used to find the angle of the wall, so it reads level by definition.';
-        else if (st === 'unsure') desc = Math.abs(m.v) > 5
-          ? 'Probably not on the wall facing you (a side wall or an edge going into the distance), so this is perspective, not tilt.'
-          : 'Unsure: this edge is far above or below eye level, so standing a few degrees off-square to the wall could cause this reading.';
-        else desc = advice(it, m);
-        var li = row(it._label, it, m, st, desc, on);
-        if (on && st === 'bad' && it.type !== 'vertical') widthHelper(li, 'i' + idx, m.v);
-        li.addEventListener('click', function () { state.scanSel = on ? -1 : idx; state.active = -1; renderPanel(); draw(); });
-        list.appendChild(li);
+        var on = state.scanSel === idx;
+        var li = row(it._label, it, measure(it), on);
+        if (on && !state.manual) showReading(it, it.key, it._label);
+        li.addEventListener('click', function () {
+          state.scanSel = on ? -1 : idx; state.active = -1;
+          renderPanel(); if (!on) focusReading(); draw();
+        });
+        (isHidden(it) ? $('secondaryList') : list).appendChild(li);
       });
-      var moreSure = sure.length - shown.filter(function (it) { return !isHidden(it); }).length, nHidden = all.length - sure.length;
+      var moreSure = Math.max(0, primary.length - state.limit), nHidden = all.length - primary.length;
       var btn = $('btnMore');
       if (moreSure > 0) { btn.textContent = 'Show ' + moreSure + ' more'; btn.dataset.mode = 'more'; }
-      else if (nHidden && !state.showHidden) { btn.textContent = 'Show ' + plural(nHidden, 'more line') + ' (uprights and likely perspective)'; btn.dataset.mode = 'hidden'; }
+      else if (nHidden) { btn.textContent = (state.showHidden ? 'Hide' : 'Show') + ' references and uprights (' + nHidden + ')'; btn.dataset.mode = 'hidden'; }
       else btn.dataset.mode = '';
       btn.classList.toggle('hidden', !btn.dataset.mode);
     }
@@ -748,8 +825,8 @@
       badge(ctx, it.segs[0].x1, it.segs[0].y1, label, col, px);
       ctx.globalAlpha = 1;
     }
-    if (state.scan) shownScan().forEach(function (it, idx) { item(it, String(it._label), COLORS[scanStatus(it)], interactive && state.scanSel === idx); });
-    state.selections.forEach(function (e, idx) { item(e.sel, letter(idx), COLORS[measure(e.sel).st], interactive && state.active === idx); });
+    if (state.scan) shownScan().forEach(function (it, idx) { item(it, String(it._label), COLORS[measure(it).status], interactive && state.scanSel === idx); });
+    state.selections.forEach(function (e, idx) { item(e.sel, letter(idx), COLORS[measure(e.sel).status], interactive && state.active === idx); });
     if (state.manual && interactive) drawManual(ctx, px);
   }
   function line(ctx, sg) { ctx.beginPath(); ctx.moveTo(sg.x1, sg.y1); ctx.lineTo(sg.x2, sg.y2); ctx.stroke(); }
@@ -766,7 +843,7 @@
     var mx = (sg.x1 + sg.x2) / 2, my = (sg.y1 + sg.y2) / 2, L = sg.length * 0.6;
     var base = Math.atan2(sg.y2 - sg.y1, sg.x2 - sg.x1);
     var f = function (a) {
-      return CV.segmentTilt(r.camera, r.frame, mx - Math.cos(a) * 10, my - Math.sin(a) * 10, mx + Math.cos(a) * 10, my + Math.sin(a) * 10, kind);
+      return CV.segmentTilt(r.camera, it.measurementFrame || (it.wall === 'side' ? r.sideFrame : r.frame), mx - Math.cos(a) * 10, my - Math.sin(a) * 10, mx + Math.cos(a) * 10, my + Math.sin(a) * 10, kind);
     };
     var lo = base - 15 * DEG, hi = base + 15 * DEG, flo = f(lo);
     for (var i = 0; i < 40; i++) { var m = (lo + hi) / 2, fm = f(m); if ((fm > 0) === (flo > 0)) { lo = m; flo = fm; } else hi = m; }
@@ -785,26 +862,32 @@
   }
   function doTap(x, y, minBox, replaceIdx) {
     if (!state || !state.det || state.tapping) return Promise.resolve(null);
-    var st = state;
+    var st = state, result = state.result;
     st.tapping = true;
     busy('Looking closer…', 200);
     return engine.tap(x, y, currentRef(), st.focal35, minBox).then(function (sel) {
-      st.tapping = false; busy(null);
+      st.tapping = false;
       if (st !== state) return null;
+      busy(null);
+      if (st.result !== result) return null;
       if (!sel) {
         toast(minBox ? 'No bigger box found around that one.' : 'No clear edge found there. Tap the middle of the object, or use Measure a line.');
         return null;
       }
       var dup = -1;
-      st.selections.forEach(function (e, i) { if (i !== replaceIdx && sel.type === 'rect' && sameBox(e.sel.box, sel.box)) dup = i; });
+      st.selections.forEach(function (e, i) { if (i !== replaceIdx && ((sel.key && e.sel.key === sel.key) || sameBox(e.sel.box, sel.box))) dup = i; });
       if (dup >= 0) st.active = dup;
-      else if (replaceIdx != null) { st.selections[replaceIdx] = { sel: sel, tap: [x, y] }; st.active = replaceIdx; }
-      else { st.selections.push({ sel: sel, tap: [x, y] }); st.active = st.selections.length - 1; }
+      else if (replaceIdx != null) { st.selections[replaceIdx] = { sel: sel, tap: [x, y], key: 'tap' + st.nextKey++ }; st.active = replaceIdx; }
+      else { st.selections.push({ sel: sel, tap: [x, y], key: 'tap' + st.nextKey++ }); st.active = st.selections.length - 1; }
       st.scanSel = -1;
       toastMsg = '';
-      renderPanel(); draw();
+      renderPanel(); focusReading(); draw();
       return sel;
-    }).catch(function (e) { st.tapping = false; busy(null); toast('Could not check that spot (' + e.message + ').'); return null; });
+    }).catch(function (e) {
+      st.tapping = false;
+      if (st === state) { busy(null); toast('Could not check that spot (' + e.message + ').'); }
+      return null;
+    });
   }
 
   // ------------------------------------------------------------ manual measure
@@ -830,17 +913,12 @@
     var p = kind === 'h' ? (dx >= 0 ? [m.a, m.b] : [m.b, m.a]) : (dy >= 0 ? [m.a, m.b] : [m.b, m.a]);
     return { kind: kind, v: CV.segmentTilt(camM, frame, p[0][0], p[0][1], p[1][0], p[1][1], kind) };
   }
-  function manualStatus(v) { return Math.abs(v) <= settings.tol ? 'ok' : 'bad'; }
   function updateManualReadout() {
-    var t = manualTilt(), st = manualStatus(t.v);
-    $('manualReadout').innerHTML = 'Drag the two dots onto an edge. ' +
-      '<b class="c-' + st + '">' + fmtDeg(t.v) + '</b> ' +
-      (t.kind === 'h' ? (st === 'ok' ? 'level' : (t.v > 0 ? 'right side high' : 'left side high')) :
-        (st === 'ok' ? 'plumb' : (t.v > 0 ? 'top leans right' : 'top leans left'))) +
-      '. Placed by hand, so less exact than a tap.';
+    var t = manualTilt();
+    $('manualReadout').textContent = 'Approximate ' + fmtDeg(t.v) + ' · Drag both dots onto an edge. Hand placement limits accuracy.';
   }
   function drawManual(ctx, px) {
-    var m = state.manual, t = manualTilt(), col = COLORS[manualStatus(t.v)];
+    var m = state.manual, col = COLORS.uncertain;
     ctx.lineCap = 'round';
     ctx.strokeStyle = 'rgba(0,0,0,.6)'; ctx.lineWidth = 4 * px;
     ctx.beginPath(); ctx.moveTo(m.a[0], m.a[1]); ctx.lineTo(m.b[0], m.b[1]); ctx.stroke();
@@ -904,10 +982,10 @@
   // ------------------------------------------------------------ wiring
   $('btnCamera').addEventListener('click', function () { openCamera(settings.rollOffset == null && !settings.calSkipped ? 'calib' : 'shoot', 'home'); });
   $('btnRetake').addEventListener('click', function () { openCamera('shoot', 'home'); });
-  $('btnCamBack').addEventListener('click', function () { var to = cam.from; closeCamera(); show(to); });
+  $('btnCamBack').addEventListener('click', leaveCamera);
   $('btnShutter').addEventListener('click', shutter);
   $('btnCamSkip').addEventListener('click', function () { settings.calSkipped = true; store.set('calSkipped', true); setCamMode('shoot'); });
-  $('btnCalRetry').addEventListener('click', function () { cam.busy = false; $('calDialog').classList.add('hidden'); updateHud(); });
+  $('btnCalRetry').addEventListener('click', function () { cam.busy = false; $('btnCamSkip').disabled = false; $('calDialog').classList.add('hidden'); updateHud(); });
   $('btnCalDone').addEventListener('click', calFinish);
   $('fileInput').addEventListener('change', function (e) { onFile(e.target.files[0]); e.target.value = ''; });
   $('btnBack').addEventListener('click', function () { show('home'); });
@@ -918,22 +996,29 @@
     $('btnScan').classList.toggle('on', state.scan);
     renderPanel(); draw();
   });
-  $('refSelect').addEventListener('change', function (e) { if (!state) return; state.ref = e.target.value; state.rollFix = 0; recompute(); });
+  $('refSelect').addEventListener('change', function (e) { if (!state) return; state.ref = e.target.value; state.rollFix = 0; state.roomIds = []; recompute(); });
   $('chkAllLines').addEventListener('change', function (e) { if (state) { state.showAll = e.target.checked; draw(); } });
   $('btnMore').addEventListener('click', function (e) {
-    if (e.target.dataset.mode === 'hidden') state.showHidden = true; else state.limit += 10;
+    if (e.target.dataset.mode === 'hidden') {
+      state.showHidden = !state.showHidden;
+      state.scanSel = -1;
+    } else state.limit += 10;
     renderPanel(); draw();
   });
   $('btnBias').addEventListener('click', function () {
     if (!state || !state.result) return;
+    state.roomIds = state.rollFix ? [] : state.result.roomIds;
     state.rollFix = state.rollFix ? 0 : state.result.roomBias;
     recompute();
   });
   // keep the room's correction as this phone's sensor calibration
   $('btnBiasKeep').addEventListener('click', function () {
     if (!state || !state.rollFix) return;
-    settings.rollOffset = state.sensorOffset + state.rollFix; store.set('rollOffset', settings.rollOffset);
-    state.sensorOffset = settings.rollOffset; state.calibrated = true; state.rollFix = 0;
+    var offset = state.sensorOffset + state.rollFix;
+    if (Math.abs(offset) > 4) return toast('Correction exceeds 4°. Calibrate with a door frame instead.');
+    if (!window.confirm('This assumes the room features are level. Replace your sensor calibration for future photos?')) return;
+    settings.rollOffset = offset; store.set('rollOffset', settings.rollOffset);
+    // Keep this capture's own calibration and room dependencies intact.
     renderCal(); recompute();
     toast('Saved. Future photos are corrected by ' + Math.abs(settings.rollOffset).toFixed(1) + '°.');
   });
@@ -944,6 +1029,7 @@
   $('tolRange').addEventListener('input', function (e) {
     settings.tol = parseFloat(e.target.value); store.set('tol', settings.tol);
     $('tolValue').textContent = settings.tol.toFixed(1) + '°';
+    if (state && state.result) { state.scanSel = -1; renderPanel(); draw(); }
   });
   $('focalInput').value = settings.focal;
   $('focalInput').addEventListener('change', function (e) {

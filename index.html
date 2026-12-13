@@ -74,6 +74,16 @@
       <div id="tapHint" class="taphint hidden">Tap what you want to check</div>
     </div>
     <div class="panel">
+      <section id="reading" class="hidden" aria-live="polite">
+        <div id="readingTitle"></div>
+        <strong id="readingAngle"></strong>
+        <div id="readingAdvice"></div>
+        <div id="adjust"></div>
+        <details id="readingDetails">
+          <summary id="readingRange"></summary>
+          <div id="readingDetail"></div>
+        </details>
+      </section>
       <div class="chiprow">
         <button id="btnScan" class="chip">Scan everything</button>
         <button id="btnMeasure" class="chip">Measure a line</button>
@@ -85,6 +95,7 @@
         <div id="summary" class="summary"></div>
         <ol id="itemList" class="items"></ol>
         <button id="btnMore" class="link hidden">Show more</button>
+        <ol id="secondaryList" class="items"></ol>
       </div>
       <div id="biasBox" class="biasbox hidden"><span id="biasText"></span><div class="dialogrow"><button id="btnBias" class="chip"></button><button id="btnBiasKeep" class="chip hidden">Remember for future photos</button></div></div>
       <div class="refrow">
@@ -111,7 +122,7 @@
       <label>Level tolerance <b id="tolValue">0.5°</b>
         <input type="range" id="tolRange" min="0.1" max="3" step="0.1" value="0.5">
       </label>
-      <p class="help">Within this many degrees counts as level. 0.5° is about 2.6 mm over 30 cm.</p>
+      <p class="help">The whole estimated range must fit within this tolerance to count as level. 0.5° is about 2.6 mm over 30 cm.</p>
 
       <h3>Tilt sensor calibration</h3>
       <p id="calStatus" class="help"></p>
@@ -122,7 +133,7 @@
       <p class="help">You point the camera at a door frame once. The app compares the frame's plumb lines with the sensor and stores the difference.</p>
 
       <label class="check"><input type="checkbox" id="chkAutoSave"> Save every photo I take to the phone</label>
-      <p class="help">Saved photos keep the sensor reading, so opening one later gives the same result.</p>
+      <p class="help">Original JPEGs keep the sensor reading and calibration. Editing or sharing may strip this information.</p>
 
       <label>Camera focal length (35 mm equivalent)
         <input type="number" id="focalInput" min="10" max="200" step="1" value="26">
