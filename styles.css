@@ -90,3 +90,5 @@ button, select, input, label.big { font: inherit; }
 .c-unsure { color: #8fa1b3; } .b-unsure { background: #8fa1b3; }
 .saverow { display: flex; gap: 8px; margin: 4px 0 12px; }
 #settings label.check { display: flex; gap: 10px; align-items: center; font-weight: 600; }
+.biasbox { background: rgba(245,176,65,.12); border: 1px solid #f5b041; border-radius: 10px; padding: 10px 12px; margin: 0 0 12px; font-size: 14px; }
+.biasbox .chip { margin-top: 8px; display: inline-block; }

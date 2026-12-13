@@ -283,7 +283,7 @@
     state = {
       canvas: c, w: c.width, h: c.height, det: null, gravity: meta.gravity, focal35: meta.focal35,
       focalSource: meta.focalSource, sensorNote: meta.sensorNote || '', result: null, selected: -1,
-      manual: null, showAll: false, showUnsure: false, limit: 8, ref: meta.gravity ? 'sensor' : 'auto', widths: {},
+      manual: null, showAll: false, showUnsure: false, limit: 8, rollFix: 0, ref: meta.gravity ? 'sensor' : 'auto', widths: {},
       original: meta.original || null
     };
     $('refSelect').querySelector('option[value=sensor]').disabled = !meta.gravity;
@@ -319,6 +319,7 @@
   function recompute() {
     if (!state || !state.det) return;
     var ref = state.ref === 'sensor' && state.gravity ? { mode: 'sensor', gravity: state.gravity } : { mode: state.ref };
+    ref.rollFix = state.rollFix || 0;
     state.result = CV.analyze(state.det, ref, state.focal35);
     state.selected = -1;
     renderPanel();
@@ -387,6 +388,16 @@
     if (state.sensorNote) notes.push(state.sensorNote);
     if (r.reference === 'image') notes.push('This assumes the phone was held perfectly level.');
     $('refNote').textContent = notes.join(' ');
+    var bb = $('biasBox');
+    if (state.rollFix) {
+      $('biasText').textContent = 'Corrected so the room\'s long lines (ceiling, floor, furniture) are level. Frames are measured against that.';
+      $('btnBias').textContent = 'Undo correction';
+      bb.classList.remove('hidden');
+    } else if (r.roomBias != null) {
+      $('biasText').textContent = 'The ceiling, floor and furniture lines all lean about ' + Math.abs(r.roomBias).toFixed(1) + '° the same way. Your phone\'s tilt sensor is probably off by that much (calibrating it in Settings fixes this for good).';
+      $('btnBias').textContent = 'Correct using the room';
+      bb.classList.remove('hidden');
+    } else bb.classList.add('hidden');
 
     var items = visibleItems();
     var shown = shownItems();
@@ -632,6 +643,11 @@
   $('focalInput').value = settings.focal;
   $('focalInput').addEventListener('change', function (e) {
     var v = parseFloat(e.target.value); if (v > 5 && v < 400) { settings.focal = v; store.set('focal', v); }
+  });
+  $('btnBias').addEventListener('click', function () {
+    if (!state || !state.result) return;
+    state.rollFix = state.rollFix ? 0 : state.result.roomBias;
+    recompute();
   });
   $('btnSavePhoto').addEventListener('click', savePhoto);
   $('btnSaveMarked').addEventListener('click', saveMarked);

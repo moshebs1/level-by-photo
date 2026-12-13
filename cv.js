@@ -421,7 +421,7 @@
           var ta1 = 0, ta2 = (a.x2 - a.x1) * ux + (a.y2 - a.y1) * uy;
           var tb1 = (b.x1 - a.x1) * ux + (b.y1 - a.y1) * uy, tb2 = (b.x2 - a.x1) * ux + (b.y2 - a.y1) * uy;
           var gap = Math.max(tb1, ta1) - Math.min(tb2, ta2);
-          if (gap > diag * 0.01) continue;
+          if (gap > diag * 0.04) continue;
           out[i] = combine(a, b);
           out.splice(j, 1);
           changed = true;
@@ -610,6 +610,12 @@
         var v = vs[k];
         var cover = Math.min(v.y2, yb) - Math.max(v.y1, yt);
         if (cover < 0.5 * gapY) continue;
+        // the side must not run far past the top or bottom edge: that would be a
+        // different, bigger box (e.g. a TV's sides paired with the stand below it)
+        var endTol = Math.max(0.22 * gapY, 6);
+        if (v.y1 < yt - endTol || v.y2 > yb + endTol) continue;
+        // and must actually reach close to both edges
+        if (v.y1 > yt + endTol || v.y2 < yb - endTol) continue;
         var vx = xAt(v, (yt + yb) / 2);
         if (Math.abs(vx - xl) < tol && (!left || v.length > left.length)) left = v;
         if (Math.abs(vx - xr) < tol && (!right || v.length > right.length)) right = v;
@@ -859,6 +865,12 @@
       if (est) { g = est.g; used = 'auto'; note = est.support + ' vertical lines agree'; refIds = est.ids; }
       else if (!note) note = 'Not enough vertical lines; using the photo edges instead';
     }
+    // optional roll correction (degrees), e.g. from the room's own long lines
+    if (ref && ref.rollFix) {
+      var rf = -ref.rollFix * DEG, cr = Math.cos(rf), sr = Math.sin(rf);
+      g = norm([g[0] * cr - g[1] * sr, g[0] * sr + g[1] * cr, g[2]]);
+      note = (note ? note + '. ' : '') + 'Corrected by ' + Math.abs(ref.rollFix).toFixed(1) + '° using the room\'s long lines';
+    }
     var frame = wallFrame(g);
     var items = buildItems(segs, cam, frame);
     // Photos taken at an angle to the wall: each detected frame/cabinet gives the wall's
@@ -940,8 +952,26 @@
     });
     var refSet = {}; refIds.forEach(function (id) { refSet[id] = true; });
     items.forEach(function (it) { it.isReference = it.type === 'vertical' && it.vsegs.some(function (id) { return refSet[id]; }); });
+    // Rooms are built level to a fraction of a degree. If the long edges (ceiling line,
+    // skirting, furniture) all lean the same way by about the same amount, the reference is
+    // probably off (typically an uncalibrated phone sensor), not the whole room.
+    var longs = [];
+    items.forEach(function (it) {
+      if (it.type !== 'edge' || it.wall === 'side') return;
+      var sg = segs[it.hsegs[0]];
+      if (sg.length >= 0.3 * cam.w && Math.abs(it.tilt) < 3) longs.push({ t: it.tilt, w: sg.length });
+    });
+    var bias = null;
+    if (longs.length >= 3) {
+      longs.sort(function (a, b) { return a.t - b.t; });
+      var tw2 = 0; longs.forEach(function (l) { tw2 += l.w; });
+      var acc2 = 0, med = longs[0].t;
+      for (var li = 0; li < longs.length; li++) { acc2 += longs[li].w; if (acc2 >= tw2 / 2) { med = longs[li].t; break; } }
+      var agreeing = longs.filter(function (l) { return Math.abs(l.t - med) < 0.4; }).length;
+      if (Math.abs(med) >= 0.4 && agreeing >= 3 && agreeing >= 0.6 * longs.length) bias = med;
+    }
     var rp = rollPitch(frame.g);
-    return { segments: segs, items: items, camera: cam, frame: frame, reference: used, note: note, roll: rp.roll, pitch: rp.pitch, wallYaw: wall ? wall.yaw : 0 };
+    return { segments: segs, items: items, camera: cam, frame: frame, reference: used, note: note, roll: rp.roll, pitch: rp.pitch, wallYaw: wall ? wall.yaw : 0, roomBias: bias };
   }
 
   return {
