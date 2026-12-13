@@ -354,10 +354,13 @@
   // unsure ones only when asked for.
   function shownItems() {
     var all = visibleItems();
-    var sure = all.filter(function (it) { return itemStatus(it) !== 'unsure'; }).slice(0, state.limit);
+    var sure = all.filter(function (it) { return !isHidden(it); }).slice(0, state.limit);
     if (!state.showUnsure) return sure;
-    return sure.concat(all.filter(function (it) { return itemStatus(it) === 'unsure'; }));
+    return sure.concat(all.filter(isHidden));
   }
+  // Uprights (curtains, door edges, furniture legs) and perspective lines are secondary:
+  // listed only on request, and not counted in the summary.
+  function isHidden(it) { return it.type === 'vertical' || itemStatus(it) === 'unsure'; }
   function itemName(it, n) {
     var base = it.type === 'rect' ? 'Frame ' + n : it.type === 'edge' ? 'Shelf or edge ' + n : 'Upright ' + n;
     return it.wall === 'side' ? base + ' (side wall)' : base;
@@ -387,12 +390,12 @@
 
     var items = visibleItems();
     var shown = shownItems();
-    var sure = items.filter(function (it) { return itemStatus(it) !== 'unsure'; });
+    var sure = items.filter(function (it) { return !isHidden(it); });
     var nOk = sure.filter(function (it) { return itemStatus(it) === 'ok'; }).length;
     var nUnsure = items.length - sure.length;
     $('summary').textContent = items.length
       ? nOk + ' of ' + sure.length + ' items level (within ±' + settings.tol.toFixed(1) + '°)'
-      : 'No straight edges found. Try Measure a line.';
+      : 'No frames or shelves found. Try Measure a line.';
     list.innerHTML = '';
     var counters = { rect: 0, edge: 0, vertical: 0 };
     shown.forEach(function (it, idx) {
@@ -424,10 +427,10 @@
       li.addEventListener('click', function () { state.selected = state.selected === idx ? -1 : idx; renderPanel(); draw(); });
       list.appendChild(li);
     });
-    var hiddenSure = sure.length - shown.filter(function (it) { return itemStatus(it) !== 'unsure'; }).length;
+    var hiddenSure = sure.length - shown.filter(function (it) { return !isHidden(it); }).length;
     var btn = $('btnMore');
     if (hiddenSure > 0) { btn.textContent = 'Show ' + hiddenSure + ' more'; btn.dataset.mode = 'more'; }
-    else if (nUnsure && !state.showUnsure) { btn.textContent = 'Show ' + nUnsure + ' unsure ' + (nUnsure === 1 ? 'line' : 'lines') + ' (likely perspective)'; btn.dataset.mode = 'unsure'; }
+    else if (nUnsure && !state.showUnsure) { btn.textContent = 'Show ' + nUnsure + ' more ' + (nUnsure === 1 ? 'line' : 'lines') + ' (uprights and likely perspective)'; btn.dataset.mode = 'unsure'; }
     else { btn.dataset.mode = ''; }
     btn.classList.toggle('hidden', !btn.dataset.mode);
     if (state.manual) updateManualReadout();
