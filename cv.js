@@ -808,7 +808,9 @@
       if ((flo > 0) === (fhi > 0)) return;
       for (var i = 0; i < 50; i++) { var m = (lo + hi) / 2, fm = tiltAt(m); if ((fm > 0) === (flo > 0)) { lo = m; flo = fm; } else hi = m; }
       var mid = (s.y1 + s.y2) / 2;
-      ests.push({ yaw: (lo + hi) / 2, wt: s.length * Math.abs(slope), y: mid, len: s.length, slope: Math.abs(slope), item: it });
+      // walls meet at right angles, so a line on a side wall gives the main wall's angle +-90°
+      var yv = (lo + hi) / 2; while (yv > 45) yv -= 90; while (yv <= -45) yv += 90;
+      ests.push({ yaw: yv, wt: s.length * Math.abs(slope), y: mid, len: s.length, slope: Math.abs(slope), item: it });
     });
     if (!ests.length) return null;
     var mkWall = function (yaw, count, single) {
@@ -894,6 +896,34 @@
       note = (note ? note + '. ' : '') + 'Wall is ' + Math.abs(wall.yaw).toFixed(1) + '° off square to the camera, corrected using ' +
         (wall.single ? 'the long ceiling or floor line, assumed level' : wall.fromLines ? wall.count + ' long horizontal lines (ceiling, floor, shelves)' : wall.count + (wall.count === 1 ? ' frame' : ' frames'));
     }
+    // Rooms have walls at right angles. Lines that are wildly off on the main wall but close
+    // to level on the perpendicular wall are on that side wall: measure them there.
+    var k90 = cross(frame.g, frame.w), side = wallFrame(g, k90);
+    var sideItems = buildItems(segs.map(function (sg) { return Object.assign({}, sg); }), cam, side, true);
+    var mainById = {}; segs.forEach(function (sg) { mainById[sg.id] = sg; });
+    var taken = {};
+    items.forEach(function (it) { if (it.type === 'rect') it.hsegs.concat(it.vsegs, it.inner).forEach(function (id) { taken[id] = true; }); });
+    var extra = [];
+    sideItems.forEach(function (si) {
+      if (si.type === 'vertical') return;
+      var ids = si.hsegs.concat(si.vsegs, si.inner);
+      if (ids.some(function (id) { return taken[id]; })) return;
+      if (Math.abs(si.tilt) > 5) return;
+      // must be clearly off on the main wall, so a slightly crooked item is never reassigned
+      var mainTilt = 0, tw = 0;
+      si.hsegs.forEach(function (id) { var sg = mainById[id]; mainTilt += sg.tilt * sg.length; tw += sg.length; });
+      if (!tw || Math.abs(mainTilt / tw) < 5) return;
+      si.wall = 'side';
+      ids.forEach(function (id) { taken[id] = true; });
+      extra.push(si);
+    });
+    if (extra.length) {
+      items = items.filter(function (it) { return !it.hsegs.concat(it.vsegs).some(function (id) { return taken[id] && it.type !== 'rect'; }) || it.type === 'rect'; });
+      items = items.concat(extra);
+      var order = { rect: 0, edge: 1, vertical: 2 };
+      items.sort(function (a, b) { return order[a.type] - order[b.type] || b.weight - a.weight; });
+    }
+
     // How much each horizontal reading would change per degree of unknown wall angle.
     // Lines far above/below eye level are sensitive; the UI uses this to flag readings that
     // perspective alone could explain when the wall angle could not be measured.

@@ -359,7 +359,8 @@
     return sure.concat(all.filter(function (it) { return itemStatus(it) === 'unsure'; }));
   }
   function itemName(it, n) {
-    return it.type === 'rect' ? 'Frame ' + n : it.type === 'edge' ? 'Shelf or edge ' + n : 'Upright ' + n;
+    var base = it.type === 'rect' ? 'Frame ' + n : it.type === 'edge' ? 'Shelf or edge ' + n : 'Upright ' + n;
+    return it.wall === 'side' ? base + ' (side wall)' : base;
   }
   function itemDesc(it, v) {
     var a = Math.abs(v).toFixed(1);

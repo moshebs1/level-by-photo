@@ -26,7 +26,11 @@ function render(opts) {
       // world ray = R^T rc
       const rw = [R[0][0] * rc[0] + R[1][0] * rc[1] + R[2][0] * rc[2], R[0][1] * rc[0] + R[1][1] * rc[1] + R[2][1] * rc[2], R[0][2] * rc[0] + R[1][2] * rc[1] + R[2][2] * rc[2]];
       const t = D / rw[2];
-      acc += shade(rw[0] * t, rw[1] * t, objects);
+      if (opts.sideX != null && rw[0] * t < opts.sideX) {
+        // side wall at X = sideX (perpendicular to the back wall), coordinates (Z, Y)
+        const t2 = opts.sideX / rw[0];
+        acc += shade(rw[2] * t2, rw[1] * t2, opts.sideObjects || [], 160);
+      } else acc += shade(rw[0] * t, rw[1] * t, objects);
     }
     let val = acc / (ss * ss);
     // gaussian-ish noise
@@ -37,8 +41,8 @@ function render(opts) {
   return { rgba: img, W, H, gravity, focal35 };
 }
 
-function shade(X, Y, objects) {
-  let c = 185 + 10 * Math.sin(X * 0.7) + 8 * Y; // wall
+function shade(X, Y, objects, base) {
+  let c = (base || 185) + 10 * Math.sin(X * 0.7) + 8 * Y; // wall
   for (const o of objects) {
     const t = o.tilt * DEG, dx = X - o.x, dy = Y - o.y;
     const lx = dx * Math.cos(t) - dy * Math.sin(t), ly = dx * Math.sin(t) + dy * Math.cos(t);
