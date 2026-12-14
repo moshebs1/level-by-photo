@@ -454,13 +454,11 @@
     var c = document.createElement('canvas');
     c.width = state.w; c.height = state.h;
     var unit = Math.max(1, Math.max(state.w, state.h) / 700); // lines and badges readable at full size
-    drawTo(c, 1, 0, 0, unit);
+    var rows = drawTo(c, 1, 0, 0, unit);
     var ctx = c.getContext('2d');
-    var rows = state.selections.map(function (e, i) { return [letter(i), e.sel]; })
-      .concat(state.scan ? shownScan().map(function (it) { return [String(it._label), it]; }) : []);
     var lines = rows.map(function (r) {
-      var m = measure(r[1]);
-      return { t: r[0] + '  ' + statusLabel(r[1], m) + '  ' + fmtDeg(m.value) + ' ±' +
+      var m = measure(r.item);
+      return { t: r.label + '  ' + statusLabel(r.item, m) + '  ' + fmtDeg(m.value) + ' ±' +
         m.uncertainty.toFixed(1) + '°', c: COLORS[m.status] };
     });
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -636,7 +634,11 @@
     var all = items || scanItems();
     var out = all.filter(function (it) { return !isHidden(it); }).slice(0, state.limit);
     if (state.showHidden) out = out.concat(all.filter(isHidden));
-    out.forEach(function (it, i) { it._label = i + 1; });
+    var number = 0;
+    out.forEach(function (it) {
+      var tapped = state.selections.findIndex(function (e) { return e.sel === it; });
+      it._label = tapped >= 0 ? letter(tapped) : ++number;
+    });
     return out;
   }
   function letter(i) { return String.fromCharCode(65 + i % 26); }
@@ -800,6 +802,28 @@
     view.scale = s; view.ox = (cv.width - state.w * s) / 2; view.oy = (cv.height - state.h * s) / 2;
     drawTo(cv, s, view.ox, view.oy, view.dpr / s, true);
   }
+  // A tapped scan result already has a letter. Draw it once, including in exports.
+  function overlayRows() {
+    var rows = state.selections.map(function (e, i) {
+      return { item: e.sel, label: letter(i), active: state.active === i };
+    });
+    if (state.scan) shownScan().forEach(function (it, i) {
+      var existing = rows.find(function (row) { return row.item === it; });
+      if (existing) {
+        if (state.scanSel === i) existing.active = true;
+      } else rows.push({ item: it, label: String(it._label), active: state.scanSel === i });
+    });
+    return rows;
+  }
+
+  // Single-edge groups are ordered longest first. For a frame, the first
+  // pair on each axis is the outer border, followed by any inset molding.
+  function outline(it) {
+    if (it.type !== 'rect') return it.segs.slice(0, 1);
+    var n = it.hsegs.length;
+    return it.segs.slice(0, Math.min(n, 2)).concat(it.segs.slice(n, n + 2));
+  }
+
   // px: size of one display unit in image pixels
   function drawTo(cv, s, ox, oy, px, interactive) {
     var ctx = cv.getContext('2d');
@@ -811,14 +835,17 @@
     if (!r) return;
     if (state.showAll && interactive) {
       ctx.lineWidth = 1.5 * px; ctx.strokeStyle = 'rgba(79,179,255,.8)';
-      r.segments.forEach(function (sg) { line(ctx, sg); });
+      state.det.segments.forEach(function (sg) { line(ctx, sg); });
+      state.selections.forEach(function (e) {
+        if (e.sel.local) e.sel.segs.forEach(function (sg) { line(ctx, sg); });
+      });
     }
     var anySel = interactive && (state.active >= 0 || state.scanSel >= 0);
     function item(it, label, col, sel) {
       if (!it.segs.length) return;
       ctx.globalAlpha = anySel && !sel ? 0.3 : 1;
       ctx.lineCap = 'round';
-      it.segs.forEach(function (sg) {
+      outline(it).forEach(function (sg) {
         ctx.strokeStyle = 'rgba(0,0,0,.6)'; ctx.lineWidth = (sel ? 6 : 4.5) * px; line(ctx, sg);
         ctx.strokeStyle = col; ctx.lineWidth = (sel ? 3.5 : 2.5) * px; line(ctx, sg);
       });
@@ -826,9 +853,12 @@
       badge(ctx, it.segs[0].x1, it.segs[0].y1, label, col, px);
       ctx.globalAlpha = 1;
     }
-    if (state.scan) shownScan().forEach(function (it, idx) { item(it, String(it._label), COLORS[measure(it).status], interactive && state.scanSel === idx); });
-    state.selections.forEach(function (e, idx) { item(e.sel, letter(idx), COLORS[measure(e.sel).status], interactive && state.active === idx); });
+    var rows = overlayRows();
+    rows.forEach(function (row) {
+      item(row.item, row.label, COLORS[measure(row.item).status], interactive && row.active);
+    });
     if (state.manual && interactive) drawManual(ctx, px);
+    return rows;
   }
   function line(ctx, sg) { ctx.beginPath(); ctx.moveTo(sg.x1, sg.y1); ctx.lineTo(sg.x2, sg.y2); ctx.stroke(); }
   function badge(ctx, x, y, text, col, px) {

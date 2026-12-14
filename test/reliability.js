@@ -65,3 +65,26 @@ console.log('Reference independence and interval checks passed');
   assert.equal(CV.selectFromTap(gray,W,H,r,400,300),null);
 }
 console.log('Independent remeasurement, room correction, nesting and low contrast passed');
+
+// A cabinet lip with a short, slightly sloping shadow beneath it. The shadow
+// lies entirely within the cabinet span and was included by the old grouping.
+for (const vertical of [false,true]) {
+  const kind = vertical ? 'v' : 'h';
+  function segment(a, b, offset, slope = 0) {
+    const length = Math.hypot(b-a,slope);
+    return {kind, length, sigmaDeg:0.04,
+      ...(vertical ? {x1:offset, y1:a, x2:offset+slope, y2:b}
+                   : {x1:a, y1:offset, x2:b, y2:offset+slope})};
+  }
+  const segments = [segment(100,500,300),segment(105,493,304),
+    segment(400,440,317,0.16),segment(112,495,309,6),segment(100,500,329)];
+  const result = CV.analyze({width:W,height:H,segments},{mode:'sensor',gravity:[0,1,0]},26);
+  const primary = result.items.find(it => [...it.hsegs,...it.vsegs].includes(0));
+  assert.deepEqual([...primary.hsegs,...primary.vsegs],[0,1]);
+  const tap = CV.selectFromTap(null,W,H,result,300,300);
+  assert.equal(tap.key,primary.key);
+  assert.deepEqual(tap.segs.map(s=>s.id),[0,1]);
+  assert.ok(Math.abs(tap.value) < 0.001);
+  assert.equal(result.segments.length,5);
+}
+console.log('Cabinet edges reject short and diverging neighbors');

@@ -13,6 +13,8 @@ Stand directly in front of the object, near its height. Keep the phone upright a
 
 Scan everything counts detected frames and horizontal edges, including uncertain objects and rows beyond the current page. Expand the secondary section for references and uprights. A scan can miss an object or detect only an edge, especially on a side wall. Tap to check the intended outline. Use “Pick a bigger box” for nested objects. The hand-placed two-point tool gives an approximate reading.
 
+Each measured edge has one colored line. The white dashed guide shows estimated level or plumb for the active selection. Close, nearly parallel segments can support a reading when they overlap most of the longest segment. Turn on “Show every detected line” to inspect individual detections in blue. This diagnostic overlay stays out of saved images.
+
 ## How it works
 
 1. A worker finds subpixel edges with Canny detection, extracts near-horizontal and near-vertical lines with a Hough transform and refines line fits against the original pixels. The app can repeat detection locally around a tap.

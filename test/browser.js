@@ -28,6 +28,35 @@ async function test(page) {
     return fs.readFile(await file.path());
   };
   await load(demo);
+  // Check the actual strokes on the preview and on the detached export canvas.
+  const strokes = await page.evaluate(async () => {
+    const proto = CanvasRenderingContext2D.prototype;
+    const original = proto.stroke;
+    const colors = [];
+    proto.stroke = function (...args) {
+      colors.push(this.strokeStyle);
+      return original.apply(this,args);
+    };
+    try {
+      const app = window.__levelApp;
+      const edge = await app.tap(600,700);
+      const normal = colors.slice();
+      colors.length = 0;
+      document.querySelector('#chkAllLines').click();
+      return {segments:edge.segs.length, detected:app.state().det.segments.length,
+        visible:normal.filter(c=>c === '#f5b041').length,
+        guides:normal.filter(c=>c === '#ffffff').length,
+        debug:colors.filter(c=>c.startsWith('rgba(79, 179, 255')).length};
+    } finally {
+      proto.stroke = original;
+      document.querySelector('#chkAllLines').click();
+    }
+  });
+  assert.ok(strokes.segments >= 2);
+  assert.equal(strokes.visible,1);
+  assert.equal(strokes.guides,1);
+  assert.equal(strokes.debug,strokes.detected);
+  await page.getByRole('button',{name:'Remove'}).click();
   await page.click('#btnScan');
   assert.match(await page.innerText('#summary'),/3 objects detected\s+1 off level · 1 uncertain · 1 level/);
   assert.equal(await page.locator('#itemList li').count(),3);
@@ -55,6 +84,12 @@ async function test(page) {
     slider.value = '0.5';
     slider.dispatchEvent(new Event('input'));
     window.legend = [];
+    window.exportStrokes = [];
+    const stroke = CanvasRenderingContext2D.prototype.stroke;
+    CanvasRenderingContext2D.prototype.stroke = function (...args) {
+      if (!this.canvas.isConnected) window.exportStrokes.push(this.strokeStyle);
+      return stroke.apply(this,args);
+    };
     const proto = CanvasRenderingContext2D.prototype, original = proto.fillText;
     proto.fillText = function (str,...args) {
       if (!this.canvas.isConnected) window.legend.push(str);
@@ -68,6 +103,11 @@ async function test(page) {
   const legend = await page.evaluate(() => window.legend.join(' '));
   assert.match(legend,/A +Off level +\+1\.6/);
   assert.match(legend,/Uncertain/);
+  const colors = await page.evaluate(() => window.exportStrokes);
+  assert.equal(colors.filter(c=>c === '#f5b041').length,1, 'one shelf stroke');
+  assert.equal(colors.filter(c=>c === '#ff5a4f').length,4, 'one frame even with both tap and scan');
+  assert.equal(colors.filter(c=>c === '#2ecc71').length,4, 'four sides for the other frame');
+  assert.equal(legend.match(/Off level/g).length,1);
   if (process.env.RESULT_SCREENSHOT) await page.screenshot({path:process.env.RESULT_SCREENSHOT});
   await page.click('#btnBack');
   console.log('Scan, tap, tolerance, width and annotated export passed');

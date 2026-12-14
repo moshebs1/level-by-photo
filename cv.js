@@ -706,6 +706,30 @@
 
   // ------------------------------------------------------------- items
 
+  // Group against the longest segment, never against a chain of neighbors.
+  // A short shadow can overlap its own entire span without supporting the edge.
+  function edgeGroups(segments, diag) {
+    var groups = [];
+    segments.slice().sort(function (a, b) { return b.length - a.length; }).forEach(function (s) {
+      var group = groups.find(function (g) {
+        var base = g[0];
+        if (Math.abs(base.tilt - s.tilt) > 0.35) return false;
+        // Project both endpoints along and perpendicular to the dominant edge.
+        var ux = (base.x2 - base.x1) / base.length, uy = (base.y2 - base.y1) / base.length;
+        var x1 = s.x1 - base.x1, y1 = s.y1 - base.y1;
+        var x2 = s.x2 - base.x1, y2 = s.y2 - base.y1;
+        var start = Math.max(0, x1 * ux + y1 * uy);
+        var end = Math.min(base.length, x2 * ux + y2 * uy);
+        if (end - start < 0.65 * base.length) return false;
+        var gap = Math.max(Math.abs(y1 * ux - x1 * uy), Math.abs(y2 * ux - x2 * uy));
+        return gap <= Math.min(diag * 0.02, base.length * 0.08);
+      });
+      if (group) group.push(s);
+      else groups.push([s]);
+    });
+    return groups;
+  }
+
   // Group segments into items: rectangles (frames, cabinets, windows), then lone edges.
   function buildItems(segs, cam, frame, strict) {
     var diag = Math.hypot(cam.w, cam.h);
@@ -806,35 +830,9 @@
       c.extraV.forEach(function (s) { it.inner.push(s.id); });
     });
 
-    // remaining horizontals: group close parallel edges (e.g. shelf top + bottom)
-    var restH = hs.filter(function (s) { return !usedSeg[s.id]; }).sort(function (a, b) { return b.length - a.length; });
-    var groups = [];
-    restH.forEach(function (s) {
-      for (var g = 0; g < groups.length; g++) {
-        var base = groups[g][0];
-        var L2 = Math.max(base.x1, s.x1), R2 = Math.min(base.x2, s.x2);
-        if (R2 - L2 < 0.5 * s.length || Math.abs(base.tilt - s.tilt) > 1.5) continue;
-        var m2 = (L2 + R2) / 2;
-        if (Math.abs(yAt(base, m2) - yAt(s, m2)) < diag * 0.03) { groups[g].push(s); return; }
-      }
-      groups.push([s]);
-    });
-    groups.forEach(function (g) { items.push(makeItem('edge', g, [], null)); });
-
-    // remaining verticals: group close parallel edges (both sides of a door post or cabinet side)
-    var restV = vs.filter(function (s) { return !usedSeg[s.id]; }).sort(function (a, b) { return b.length - a.length; });
-    var vgroups = [];
-    restV.forEach(function (s) {
-      for (var g = 0; g < vgroups.length; g++) {
-        var base = vgroups[g][0];
-        var T = Math.max(base.y1, s.y1), B = Math.min(base.y2, s.y2);
-        if (B - T < 0.5 * s.length || Math.abs(base.tilt - s.tilt) > 1.5) continue;
-        var m2 = (T + B) / 2;
-        if (Math.abs(xAt(base, m2) - xAt(s, m2)) < diag * 0.03) { vgroups[g].push(s); return; }
-      }
-      vgroups.push([s]);
-    });
-    vgroups.forEach(function (g) { items.push(makeItem('vertical', [], g, null)); });
+    function unused(s) { return !usedSeg[s.id]; }
+    edgeGroups(hs.filter(unused), diag).forEach(function (g) { items.push(makeItem('edge', g, [], null)); });
+    edgeGroups(vs.filter(unused), diag).forEach(function (g) { items.push(makeItem('vertical', [], g, null)); });
 
     var order = { rect: 0, edge: 1, vertical: 2 };
     items.sort(function (a, b) { return order[a.type] - order[b.type] || b.weight - a.weight; });
@@ -987,14 +985,8 @@
       if (!onLine) return { type: 'rect', hsegs: some([best.top, best.bot]), vsegs: some([best.left, best.right]), box: b, sidesFound: 4 - best.missing };
     }
     if (near) {
-      var isH = near.kind === 'h', grp = [near];
-      (isH ? hs : vs).forEach(function (q) {
-        if (q === near || Math.abs(q.tilt - near.tilt) > 1.5) return;
-        var lo = Math.max(isH ? q.x1 : q.y1, isH ? near.x1 : near.y1), hi = Math.min(isH ? q.x2 : q.y2, isH ? near.x2 : near.y2);
-        if (hi - lo < 0.5 * Math.min(q.length, near.length)) return;
-        var mid = (lo + hi) / 2, d = isH ? Math.abs(yAt(q, mid) - yAt(near, mid)) : Math.abs(xAt(q, mid) - xAt(near, mid));
-        if (d < diag * 0.02) grp.push(q);
-      });
+      var isH = near.kind === 'h';
+      var grp = edgeGroups(isH ? hs : vs, diag).find(function (g) { return g.includes(near); });
       return isH ? { type: 'edge', hsegs: grp, vsegs: [], box: null } : { type: 'vertical', hsegs: [], vsegs: grp, box: null };
     }
     return null;
